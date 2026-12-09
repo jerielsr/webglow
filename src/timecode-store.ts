@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { validateTimecodeProgram } from './validation.js';
-import type { TimecodeProgram } from './types.js';
+import type { TimecodeProgram, TimecodeRate } from './types.js';
 
 interface PersistedTimecode { version: 1; program: TimecodeProgram }
 
@@ -11,7 +11,34 @@ export const DEFAULT_TIMECODE_PROGRAM: TimecodeProgram = {
   frameRate: '25',
   sequences: [],
   segments: [],
+  displayMode: 'timecode',
+  snapMode: 'off',
+  gridMs: 100,
+  bpm: 120,
+  beatsPerBar: 4,
+  seekBehavior: 'reconstruct-state',
+  timecodeLossBehavior: 'hold',
+  timecodeOffsetFrames: 0,
+  autoStart: false,
+  markers: [],
+  templates: [],
+  chases: [],
+  hits: [],
+  macros: [],
 };
+
+const RATE_INFO: Record<TimecodeRate, { nominal: number; actual: number; drop: number }> = {
+  '23.976': { nominal: 24, actual: 24_000 / 1_001, drop: 0 },
+  '24': { nominal: 24, actual: 24, drop: 0 },
+  '25': { nominal: 25, actual: 25, drop: 0 },
+  '29.97df': { nominal: 30, actual: 30_000 / 1_001, drop: 2 },
+  '29.97ndf': { nominal: 30, actual: 30_000 / 1_001, drop: 0 },
+  '30': { nominal: 30, actual: 30, drop: 0 },
+};
+
+export function getRateInfo(rate: TimecodeRate): { nominal: number; actual: number; drop: number } {
+  return RATE_INFO[rate];
+}
 
 export class TimecodeStore {
   private program: TimecodeProgram = structuredClone(DEFAULT_TIMECODE_PROGRAM);
@@ -46,15 +73,90 @@ export class TimecodeStore {
   async removeCue(cueId: string): Promise<number> {
     const previous = this.program;
     let removed = 0;
+    let changed = false;
+    const removeFromSequences = (sequences: TimecodeProgram['sequences']) => sequences.map((sequence) => {
+      const events = sequence.events.filter((event) => !(event.type === undefined || event.type === 'cue') || event.cueId !== cueId);
+      removed += sequence.events.length - events.length;
+      if (events.length !== sequence.events.length) changed = true;
+      return { ...sequence, events };
+    });
+    const hits = (this.program.hits ?? []).map((hit) => {
+      if (hit.sourceCueId !== cueId) return hit;
+      changed = true;
+      return { ...hit, sourceCueId: undefined };
+    });
     this.program = {
       ...this.program,
-      sequences: this.program.sequences.map((sequence) => {
-        const events = sequence.events.filter((event) => event.cueId !== cueId);
-        removed += sequence.events.length - events.length;
-        return { ...sequence, events };
-      }),
+      sequences: removeFromSequences(this.program.sequences),
+      templates: removeFromSequences(this.program.templates ?? []),
+      hits,
     };
-    if (!removed) return 0;
+    if (!changed) return 0;
+    try { await this.persist(); } catch (error) { this.program = previous; throw error; }
+    return removed;
+  }
+
+  async removeStack(stackId: string): Promise<number> {
+    const previous = this.program;
+    let removed = 0;
+    let changed = false;
+    const removeFromSequences = (sequences: TimecodeProgram['sequences']) => sequences.map((sequence) => {
+      const events = sequence.events.filter((event) => event.type !== 'stack' || event.stackId !== stackId);
+      const stackIds = (sequence.stackIds ?? []).filter((id) => id !== stackId);
+      removed += sequence.events.length - events.length;
+      if (events.length !== sequence.events.length || stackIds.length !== (sequence.stackIds ?? []).length) changed = true;
+      return { ...sequence, events, stackIds };
+    });
+    const hits = (this.program.hits ?? []).map((hit) => {
+      if (hit.stackId !== stackId) return hit;
+      changed = true;
+      return { ...hit, stackId: undefined };
+    });
+    this.program = {
+      ...this.program,
+      sequences: removeFromSequences(this.program.sequences),
+      templates: removeFromSequences(this.program.templates ?? []),
+      hits,
+    };
+    if (!changed) return 0;
+    try { await this.persist(); } catch (error) { this.program = previous; throw error; }
+    return removed;
+  }
+
+  async removeChase(chaseId: string): Promise<number> {
+    const previous = this.program;
+    let removed = 0;
+    const removeFromSequences = (sequences: TimecodeProgram['sequences']) => sequences.map((sequence) => {
+      const events = sequence.events.filter((event) => event.type !== 'chase' || event.chaseId !== chaseId);
+      removed += sequence.events.length - events.length;
+      return { ...sequence, events };
+    });
+    this.program = {
+      ...this.program,
+      chases: (this.program.chases ?? []).filter((chase) => chase.id !== chaseId),
+      sequences: removeFromSequences(this.program.sequences),
+      templates: removeFromSequences(this.program.templates ?? []),
+    };
+    if (!removed && (previous.chases ?? []).every((chase) => chase.id !== chaseId)) return 0;
+    try { await this.persist(); } catch (error) { this.program = previous; throw error; }
+    return removed;
+  }
+
+  async removeHit(hitId: string): Promise<number> {
+    const previous = this.program;
+    let removed = 0;
+    const removeFromSequences = (sequences: TimecodeProgram['sequences']) => sequences.map((sequence) => {
+      const events = sequence.events.filter((event) => event.type !== 'hit' || event.hitId !== hitId);
+      removed += sequence.events.length - events.length;
+      return { ...sequence, events };
+    });
+    this.program = {
+      ...this.program,
+      hits: (this.program.hits ?? []).filter((hit) => hit.id !== hitId),
+      sequences: removeFromSequences(this.program.sequences),
+      templates: removeFromSequences(this.program.templates ?? []),
+    };
+    if (!removed && (previous.hits ?? []).every((hit) => hit.id !== hitId)) return 0;
     try { await this.persist(); } catch (error) { this.program = previous; throw error; }
     return removed;
   }

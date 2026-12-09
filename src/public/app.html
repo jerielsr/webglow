@@ -38,6 +38,8 @@
           <div class="command-actions">
             <button id="history-undo" class="console-button subtle-button" type="button" title="Undo output change" disabled>Undo</button>
             <button id="history-redo" class="console-button subtle-button" type="button" title="Redo output change" disabled>Redo</button>
+            <button id="editor-history-undo" class="console-button subtle-button" type="button" title="Undo cue, stack, show, or timeline edit" disabled>Undo edit</button>
+            <button id="editor-history-redo" class="console-button subtle-button" type="button" title="Redo cue, stack, show, or timeline edit" disabled>Redo edit</button>
             <button id="clear-programmer" class="console-button subtle-button" type="button">Clear</button>
             <button id="all-fixtures" class="console-button subtle-button" type="button">All fixtures</button>
             <button id="toggle-command-history" class="console-button subtle-button" type="button" aria-expanded="false">History</button>
@@ -56,6 +58,19 @@
               <span id="fixture-count" class="console-count">0 fixtures</span>
             </div>
             <p id="fixture-sort-hint" class="fixture-sort-hint">Order is controlled in Settings.</p>
+            <div class="fixture-group-console" aria-label="Saved fixture groups">
+              <div class="fixture-group-controls">
+                <label>Fixture group<select id="fixture-group-select"><option value="">No saved groups</option></select></label>
+                <button id="select-fixture-group" class="console-button subtle-button" type="button">Select group</button>
+                <button id="fixture-group-on" class="console-button go-button" type="button">Group on</button>
+                <button id="fixture-group-off" class="console-button danger-button" type="button">Group off</button>
+              </div>
+              <details class="fixture-group-editor">
+                <summary>Save or edit groups</summary>
+                <div class="fixture-group-editor-tools"><label>Group name<input id="fixture-group-name" maxlength="80" placeholder="Stage wash" /></label><button id="save-fixture-group" class="console-button subtle-button" type="button">Save selected</button><button id="update-fixture-group" class="console-button subtle-button" type="button">Replace members</button><button id="delete-fixture-group" class="console-button danger-button" type="button">Delete group</button></div>
+                <p>Select fixtures in the sheet, then save them as a reusable group. Group on/off keeps the current look and only changes output.</p>
+              </details>
+            </div>
             <div id="fixture-grid" class="fixture-grid" aria-live="polite"></div>
             <p id="fixture-empty" class="console-empty" hidden>Create displays in Setup, then select them here.</p>
           </section>
@@ -161,15 +176,32 @@
 
         <section class="console-panel cue-stack" aria-labelledby="cue-stack-title">
           <div class="console-panel-heading">
-            <div><p>Cue stack</p><h1 id="cue-stack-title">Main playback</h1></div>
+            <div><p>Cues &amp; reusable hits</p><h1 id="cue-stack-title">Main playback</h1></div>
             <div class="cue-console-controls">
               <div class="cue-live-controls"><span id="active-cue" class="active-cue">Standby</span><button id="cue-back" class="console-button subtle-button" type="button">Back</button><button id="cue-go-next" class="console-button go-button" type="button">GO</button></div>
               <div class="cue-record">
                 <label>Cue <input id="cue-number" inputmode="decimal" value="1" aria-label="Cue number" /></label>
                 <label>Name <input id="cue-name" placeholder="Warm welcome" aria-label="Cue name" /></label>
-                <label>Targets <select id="cue-target-mode"><option value="selected">Selected</option><option value="all">All current &amp; future</option></select></label>
-                <label class="cue-scale-toggle"><input id="cue-scale-effect" type="checkbox" /><span>Auto-scale across current and future guests</span></label>
-                <button id="record-cue" class="console-button record-button" type="button">Record</button>
+                <label>Targets <select id="cue-target-mode"><option value="selected">Selected fixtures</option><option value="guests">Audience guests · now &amp; future</option><option value="all">All fixtures · now &amp; future</option></select></label>
+                <label class="cue-scale-toggle"><input id="cue-scale-effect" type="checkbox" /><span id="cue-scale-copy">Scale effects as fixtures join</span></label>
+                <details class="cue-advanced-editor"><summary>Timing, follow-on and notes</summary>
+                  <div class="cue-advanced-grid">
+                    <label>Start delay · ms<input id="cue-delay-ms" type="number" min="0" max="60000" step="1" value="0" /></label>
+                    <label>Fade-out · ms<input id="cue-fade-out-ms" type="number" min="0" max="60000" step="1" value="0" /></label>
+                    <label>Follow-on cue<select id="cue-follow-id"><option value="">None</option></select></label>
+                    <label>Follow delay · ms<input id="cue-follow-delay-ms" type="number" min="0" max="600000" step="1" value="0" /></label>
+                    <label class="cue-notes-field">Cue notes<textarea id="cue-notes" maxlength="2000" rows="2" placeholder="Operator notes or transition instructions"></textarea></label>
+                  </div>
+                  <div class="cue-attribute-timings">
+                    <strong>Attribute timing · fade / delay in ms</strong>
+                    <label>Intensity<input id="cue-intensity-timing" placeholder="inherit" inputmode="numeric" aria-label="Intensity fade and delay in milliseconds" /></label>
+                    <label>Colour<input id="cue-colour-timing" placeholder="inherit" inputmode="numeric" aria-label="Colour fade and delay in milliseconds" /></label>
+                    <label>Effect<input id="cue-effect-timing" placeholder="inherit" inputmode="numeric" aria-label="Effect fade and delay in milliseconds" /></label>
+                    <label>Media<input id="cue-media-timing" placeholder="inherit" inputmode="numeric" aria-label="Media fade and delay in milliseconds" /></label>
+                    <small>Enter “fade,delay”, for example “800,250”. Leave empty to use the cue fade.</small>
+                  </div>
+                </details>
+                <button id="record-cue" class="console-button record-button" type="button">Record cue / hit</button>
               </div>
             </div>
           </div>
@@ -177,22 +209,86 @@
             <div id="cue-stack-tabs" class="cue-stack-tabs" aria-label="Cue stacks"></div>
             <div class="cue-stack-tools"><label>New stack / rename<input id="cue-stack-name" maxlength="80" placeholder="Song name" /></label><button id="cue-stack-earlier" class="console-button subtle-button" type="button" title="Move stack earlier">← Stack</button><button id="cue-stack-later" class="console-button subtle-button" type="button" title="Move stack later">Stack →</button><button id="create-cue-stack" class="console-button subtle-button" type="button">Create stack</button><button id="rename-cue-stack" class="console-button subtle-button" type="button">Rename active</button><button id="delete-cue-stack" class="console-button danger-button" type="button">Delete empty</button></div>
           </div>
+          <div class="cue-edit-toolbar"><span id="cue-selection-count" class="timecode-active-sequence">No cues selected</span><button id="cue-copy-selected" class="console-button subtle-button" type="button" disabled>Copy</button><button id="cue-paste-selected" class="console-button subtle-button" type="button" disabled>Paste into stack</button><button id="cue-duplicate-selected" class="console-button subtle-button" type="button" disabled>Duplicate</button><label>Move to stack<select id="cue-move-target"></select></label><button id="cue-move-selected" class="console-button subtle-button" type="button" disabled>Move selected</button></div>
           <div class="cue-table-head" aria-hidden="true"><span>Cue</span><span>Name</span><span>Fixtures</span><span>Fade</span><span>Playback</span></div>
           <div id="cue-list" class="cue-list"></div>
           <p id="cue-empty" class="console-empty">Record the current programmer values as Cue 1.</p>
+          <div class="cue-stack-timeline-panel">
+            <div class="console-panel-heading"><div><p>Independent stack clock</p><h2>Cue-stack recording</h2></div><output id="cue-stack-record-clock" class="timecode-clock">00:00:00:00</output></div>
+            <div class="cue-stack-timeline-controls"><button id="cue-stack-record-start" class="console-button record-button" type="button">Record stack</button><button id="cue-stack-record-stop" class="console-button danger-button" type="button" disabled>Stop recording</button><button id="cue-stack-play" class="console-button go-button" type="button">Play stack</button><button id="cue-stack-play-stop" class="console-button subtle-button" type="button" disabled>Stop stack playback</button><label>Duration · ms<input id="cue-stack-duration-ms" type="number" min="0" step="1" value="0" /></label><label><input id="cue-stack-loop" type="checkbox" /> Loop</label><label>Loop count · 0 = forever<input id="cue-stack-loop-count" type="number" min="0" max="1000" step="1" value="0" /></label><label>Follow stack<select id="cue-stack-follow"><option value="">None</option></select></label></div>
+            <div id="cue-stack-timeline" class="cue-stack-timeline" aria-label="Cue-stack recording timeline"></div>
+            <p id="cue-stack-timeline-status" class="console-copy">Record manual lighting actions against this stack's own zero, then arrange or edit them independently.</p>
+          </div>
         </section>
 
         <section class="console-panel timecode-editor-block program-song-timeline" aria-label="Song cue timeline programming">
           <div class="console-panel-heading"><div><p>Song timeline · relative time</p><h2>Arrange cues for this song</h2></div></div>
-          <form id="timecode-sequence-form" class="timecode-inline-form"><label>New timeline name<input id="timecode-sequence-name" maxlength="80" placeholder="Welcome" required /></label><button class="console-button subtle-button" type="submit">Add timeline</button></form>
+          <form id="timecode-sequence-form" class="timecode-inline-form"><label>New show name<input id="timecode-sequence-name" maxlength="80" placeholder="Opening worship" required /></label><button class="console-button subtle-button" type="submit">Create show</button></form>
+          <div class="timecode-show-tools"><label>Cue stacks in this show<select id="timecode-show-stacks" multiple size="3" aria-label="Cue stacks included in the selected show"></select></label><button id="timecode-save-show-stacks" class="console-button subtle-button" type="button">Assign stacks</button><button id="timecode-save-template" class="console-button subtle-button" type="button">Save as template</button><label>Templates<select id="timecode-show-template"></select></label><button id="timecode-load-template" class="console-button subtle-button" type="button">Use template</button><button id="timecode-export-show" class="console-button subtle-button" type="button">Export show</button><label class="show-import-label">Import show<input id="timecode-import-show" type="file" accept=".wgshow,.json,application/json" /></label></div>
           <div id="timecode-sequence-list" class="timecode-sequence-list" aria-label="Saved song timelines"></div>
           <select id="timecode-sequence-select" class="visually-hidden" aria-label="Timeline to edit" tabindex="-1"></select>
-          <div class="timecode-sequence-tools"><span id="timecode-active-sequence" class="timecode-active-sequence">Select a song timeline</span><button id="timecode-sequence-delete" class="console-button danger-button" type="button">Delete timeline</button></div>
-          <div class="timecode-capture-tools"><span id="timecode-sequence-origin">LTC zero not set</span><button id="timecode-set-zero" class="console-button subtle-button" type="button">Set zero to current LTC</button></div>
-          <form id="timecode-event-form" class="timecode-inline-form"><label>Cue stack<select id="timecode-event-stack" required></select></label><label>Cue<select id="timecode-event-cue" required></select></label><label>At (HH:MM:SS:FF)<input id="timecode-event-frame" value="00:00:00:00" inputmode="numeric" required /></label><button id="timecode-capture-event" class="console-button subtle-button" type="button">Use current LTC</button><button class="console-button go-button" type="submit">Place cue</button></form>
-          <label class="guest-toggle timecode-live-record"><input id="timecode-live-record" type="checkbox" disabled /><span>When Record is pressed in Program, add that cue to this song at the current LTC position</span></label>
+          <div class="timecode-sequence-tools"><span id="timecode-active-sequence" class="timecode-active-sequence">Select a song timeline</span><label class="timecode-sequence-name-edit">Rename selected<input id="timecode-sequence-rename-name" maxlength="80" /></label><button id="timecode-sequence-rename" class="console-button subtle-button" type="button">Rename</button><button id="timecode-sequence-duplicate" class="console-button subtle-button" type="button">Duplicate</button><button id="timecode-sequence-delete" class="console-button danger-button" type="button">Delete show</button></div>
+          <div class="timecode-capture-tools"><span id="timecode-sequence-origin">LTC zero not set</span><button id="timecode-set-zero" class="console-button subtle-button" type="button">Set zero to current LTC</button><label>Trigger mode<select id="timecode-sequence-trigger-mode"><option value="manual">Manual</option><option value="automatic">Automatic</option></select></label><label><input id="timecode-sequence-loop" type="checkbox" /> Loop show</label><label>Loop count · 0 = forever<input id="timecode-sequence-loop-count" type="number" min="0" max="1000" step="1" value="0" /></label><label>Show length · ms<input id="timecode-sequence-duration-ms" type="number" min="0" step="1" value="0" /></label></div>
+          <div class="timecode-capture-tools"><label>Display<select id="timecode-display-mode"><option value="timecode">SMPTE timecode</option><option value="minutes-seconds">Minutes / seconds</option><option value="milliseconds">Milliseconds</option><option value="bars-beats">Bars and beats</option><option value="beat-relative">Beat-relative</option></select></label><label>Snap<select id="timecode-snap-mode"><option value="off">Off · millisecond precision</option><option value="grid">Grid</option><option value="frame">Frames</option><option value="beat">Beats</option><option value="bar">Bars</option><option value="marker">Markers</option></select></label><label>Grid · ms<input id="timecode-grid-ms" type="number" min="1" max="60000" step="1" value="100" /></label><label>BPM<input id="timecode-bpm" type="number" min="20" max="300" step="0.1" value="120" /></label><label>Beats / bar<input id="timecode-beats-per-bar" type="number" min="1" max="16" step="1" value="4" /></label><button id="timecode-add-marker" class="console-button subtle-button" type="button">Add marker at position</button></div>
+          <div id="timecode-song-record-transport" class="timecode-song-record-transport"><div><span class="timecode-label">Song clock</span><output id="timecode-song-record-clock" class="timecode-clock">00:00:00:00</output><span id="timecode-song-record-status" class="timecode-input-state">Ready · start at zero</span></div><div><button id="timecode-song-record-start" class="console-button go-button" type="button" disabled>Start song recording</button><button id="timecode-song-record-stop" class="console-button danger-button" type="button" disabled>Stop recording</button></div></div>
+          <div class="timecode-punch-record"><label>Re-record from<input id="timecode-record-range-start" value="00:00:00:00" inputmode="numeric" /></label><label>to<input id="timecode-record-range-end" value="00:00:10:00" inputmode="numeric" /></label><button id="timecode-record-section" class="console-button record-button" type="button" disabled>Replace &amp; record section</button><span class="console-copy">Removes events in this range, then records new actions until the end.</span></div>
+          <p class="console-copy">Hits are one-shot effects; macros save reusable lighting looks. Place either on a show timeline, or trigger them from the executor controls, a shortcut, or the API.</p>
+          <form id="timecode-event-form" class="timecode-inline-form"><label>Action<select id="timecode-event-type"><option value="cue">Cue</option><option value="stack">Cue stack</option><option value="chase">Chase</option><option value="hit">Hit</option><option value="snapshot">Macro / output look</option><option value="blackout">Blackout</option><option value="flash">Flash</option></select></label><label>Cue stack<select id="timecode-event-stack" required></select></label><label id="timecode-cue-field">Cue<select id="timecode-event-cue" required></select></label><label id="timecode-chase-field" hidden>Chase<select id="timecode-event-chase"></select></label><label id="timecode-hit-field" hidden>Hit<select id="timecode-event-hit"></select></label><label id="timecode-macro-field" hidden>Macro<select id="timecode-event-macro"></select></label><label>At<input id="timecode-event-frame" value="00:00:00:00" inputmode="numeric" required /></label><label>Duration · ms<input id="timecode-event-duration" type="number" min="0" step="1" value="1000" /></label><label>Label<input id="timecode-event-label" maxlength="80" placeholder="Drum hit or transition" /></label><button id="timecode-capture-event" class="console-button subtle-button" type="button">Use current position</button><button class="console-button go-button" type="submit">Place event</button></form>
+          <div class="timecode-edit-toolbar"><span id="timecode-selection-status" class="timecode-active-sequence" aria-live="polite">No events selected</span><div><label><input id="timecode-ripple-edit" type="checkbox" /> Ripple edit</label><label>Stretch end to<input id="timecode-stretch-duration" value="00:00:04:00" aria-label="New end position for selected timeline section" /></label><button id="timecode-stretch-selection" class="console-button subtle-button" type="button" disabled>Stretch section</button><button id="timecode-quantize-events" class="console-button subtle-button" type="button" disabled title="Uses the current snap setting; Off uses the millisecond grid">Quantise selected</button><label>Zoom<input id="timecode-song-zoom" type="range" min="1" max="8" step="1" value="1" /></label><button id="timecode-event-reorder-earlier" class="console-button subtle-button" type="button" disabled>Earlier</button><button id="timecode-event-reorder-later" class="console-button subtle-button" type="button" disabled>Later</button><button id="timecode-copy-events" class="console-button subtle-button" type="button" disabled>Copy</button><button id="timecode-paste-events" class="console-button subtle-button" type="button" disabled>Paste</button><button id="timecode-duplicate-events" class="console-button subtle-button" type="button" disabled>Duplicate</button><button id="timecode-delete-events" class="console-button danger-button" type="button" disabled>Delete selected</button></div></div>
+          <p class="console-copy timecode-edit-hint">Drag cues from the cue stack onto this track. Drag markers to move them; click to select, then Shift-click or Command/Ctrl-click to select more. Paste uses the position above.</p>
+          <label class="guest-toggle timecode-live-record"><input id="timecode-live-record" type="checkbox" disabled /><span>Record lighting triggers and programmer changes at the song clock or current LTC position</span></label>
           <div id="timecode-song-timeline" class="timecode-song-timeline" aria-label="Song cue timeline"></div>
           <div id="timecode-sequence-events" class="timecode-event-list"></div>
+        </section>
+
+        <section class="console-panel effect-editors" aria-label="Chase and hit programming">
+          <div class="console-panel-heading"><div><p>Reusable effects</p><h2>Chases &amp; hits</h2><span class="console-copy">Build step-based movement and one-shot effects, then trigger them from the timeline, keyboard, executor controls, or API.</span></div></div>
+          <div class="chase-hit-editor-grid">
+            <section class="chase-hit-editor">
+              <h3>Chase editor</h3>
+              <form id="chase-form" class="console-form effect-form">
+                <input id="chase-id" type="hidden" />
+                <label>Name<input id="chase-name" maxlength="80" placeholder="Stage wave" required /></label>
+                <label>Fixture target<select id="chase-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="group">Fixture group</option></select></label>
+                <label id="chase-group-field" hidden>Fixture group<select id="chase-group"></select></label>
+                <label>Fixture order · comma-separated IDs<input id="chase-fixture-order" placeholder="Uses current fixture order" /></label>
+                <div class="effect-form-row"><label>Direction<select id="chase-direction"><option value="forward">Forward</option><option value="reverse">Reverse</option><option value="bounce">Bounce</option><option value="random">Random</option></select></label><label>BPM<input id="chase-bpm" type="number" min="20" max="300" step="0.1" value="120" /></label><label>Rate ×<input id="chase-rate" type="number" min="0.1" max="8" step="0.1" value="1" /></label></div>
+                <div class="effect-form-row"><label>Repetitions<input id="chase-repetitions" type="number" min="1" max="1000" step="1" value="1" /></label><label>Width · fixtures<input id="chase-width" type="number" min="1" max="512" step="1" value="1" /></label><label>Phase<input id="chase-phase" type="number" min="0" max="1" step="0.01" value="0" /></label><label><input id="chase-infinite" type="checkbox" /> Loop forever</label></div>
+                <div class="effect-step-heading"><strong>Steps</strong><button id="chase-add-step" class="console-button subtle-button" type="button">Add step</button></div>
+                <div id="chase-steps" class="chase-step-list"></div>
+                <div class="row-actions"><button class="console-button go-button" type="submit">Save chase</button><button id="chase-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
+              </form>
+              <div id="chase-list" class="effect-list" aria-label="Saved chases"></div>
+            </section>
+            <section class="chase-hit-editor">
+              <h3>Hit generator</h3>
+              <form id="hit-form" class="console-form effect-form">
+                <input id="hit-id" type="hidden" />
+                <label>Name<input id="hit-name" maxlength="80" placeholder="Drum accent" required /></label>
+                <label>Build from cue<select id="hit-from-cue"><option value="">Current programmer output</option></select></label>
+                <div class="effect-form-row"><label>Fixture target<select id="hit-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="guests">Audience guests</option><option value="cue">Use cue targets</option></select></label><label>Duration · ms<input id="hit-duration" type="number" min="1" max="300000" step="1" value="250" /></label></div>
+                <div class="effect-form-row"><label>Retrigger<select id="hit-policy"><option value="restart">Restart immediately</option><option value="ignore">Ignore while playing</option><option value="queue">Queue next trigger</option><option value="extend">Extend current effect</option><option value="overlap">Overlap where supported</option></select></label><label>Keyboard shortcut<input id="hit-shortcut" maxlength="32" placeholder="Press a key" /></label></div>
+                <div class="effect-form-row"><label>Color<input id="hit-color" type="color" value="#FFFFFF" /></label><label>Intensity · %<input id="hit-brightness" type="number" min="0" max="100" step="1" value="100" /></label><label>Pattern<select id="hit-pattern"><option value="solid">Solid</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="breathe">Breathe</option><option value="chase">Chase</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option></select></label><label>Speed<input id="hit-speed" type="number" min="0" max="100" step="1" value="80" /></label></div>
+                <label>Fade · ms<input id="hit-fade" type="number" min="0" max="60000" step="1" value="0" /></label>
+                <label>Notes<textarea id="hit-notes" maxlength="2000" rows="2" placeholder="Optional operator note"></textarea></label>
+                <div class="row-actions"><button class="console-button go-button" type="submit">Save hit</button><button id="hit-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
+              </form>
+              <div id="hit-list" class="effect-list" aria-label="Saved one-shot hits"></div>
+            </section>
+          </div>
+          <section class="chase-hit-editor macro-editor" aria-label="Lighting macro editor">
+            <h3>Reusable macros</h3>
+            <p class="console-copy">Save a programmer look as a one-touch action. Triggering it is recorded as an editable output event on active song and cue-stack recordings.</p>
+            <form id="macro-form" class="console-form effect-form">
+              <input id="macro-id" type="hidden" />
+              <label>Name<input id="macro-name" maxlength="80" placeholder="Warm stage wash" required /></label>
+              <div class="effect-form-row"><label>Fixture target<select id="macro-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="guests">Audience guests</option><option value="group">Fixture group</option></select></label><label id="macro-group-field" hidden>Fixture group<select id="macro-group"></select></label><label>Keyboard shortcut<input id="macro-shortcut" maxlength="32" placeholder="Press a key" /></label></div>
+              <div class="effect-form-row"><label>Color<input id="macro-color" type="color" value="#FFFFFF" /></label><label>Intensity · %<input id="macro-brightness" type="number" min="0" max="100" step="1" value="100" /></label><label>Pattern<select id="macro-pattern"><option value="solid">Solid</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="breathe">Breathe</option><option value="chase">Chase</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option></select></label><label>Speed<input id="macro-speed" type="number" min="0" max="100" step="1" value="50" /></label><label>Fade · ms<input id="macro-fade" type="number" min="0" max="60000" step="1" value="250" /></label></div>
+              <label>Notes<textarea id="macro-notes" maxlength="2000" rows="2" placeholder="Optional operator note"></textarea></label>
+              <div class="row-actions"><button class="console-button go-button" type="submit">Save macro</button><button id="macro-use-programmer" class="console-button subtle-button" type="button">Load current programmer look</button><button id="macro-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
+            </form>
+            <div id="macro-list" class="effect-list" aria-label="Saved lighting macros"></div>
+          </section>
         </section>
 
       </section>
@@ -202,7 +298,7 @@
         <section class="console-panel timecode-console" aria-labelledby="timecode-console-title">
           <div class="console-panel-heading"><div><p>SMPTE playback</p><h1 id="timecode-console-title">Timecode transport</h1></div><span id="timecode-control-status" class="console-count">Disarmed</span></div>
           <div class="timecode-console-top">
-            <div><span class="timecode-label">Current clock</span><output id="timecode-control-clock" class="timecode-clock">00:00:00:00</output><span id="timecode-control-input" class="timecode-input-state">LTC input stopped</span></div>
+            <div class="timecode-clocks"><div><span class="timecode-label">Project / internal clock</span><output id="timecode-control-clock" class="timecode-clock">00:00:00:00</output></div><div><span class="timecode-label">Incoming LTC</span><output id="timecode-incoming-clock" class="timecode-clock">--:--:--:--</output></div><span id="timecode-control-input" class="timecode-input-state">LTC input stopped</span><span id="timecode-triggered-event" class="timecode-input-state">No event triggered</span></div>
             <div class="timecode-transport">
               <label>Test from <input id="timecode-test-start" value="00:00:00:00" inputmode="numeric" aria-label="Test playback start timecode" /></label>
               <button id="timecode-arm-ltc" class="console-button subtle-button" type="button" aria-pressed="false">Arm LTC</button>
@@ -210,15 +306,17 @@
               <button id="timecode-stop" class="console-button danger-button" type="button">Stop</button>
             </div>
           </div>
-          <p class="console-copy">Arm LTC to run cues from the microphone timecode input. Play test advances the same show timeline internally, without an incoming signal. Manual GO remains available as a backup.</p>
+          <div class="timecode-transport-options"><label>Seek behavior<select id="timecode-seek-behavior"><option value="catch-up">Catch up</option><option value="position-only">Position only</option><option value="reconstruct-state">Reconstruct state</option><option value="restart-show">Restart selected show</option></select></label><label>Timecode loss<select id="timecode-loss-behavior"><option value="hold">Hold output</option><option value="stop">Stop playback</option><option value="blackout">Blackout</option><option value="reconstruct-state">Reconstruct current state</option></select></label><label>Offset · frames<input id="timecode-offset-frames" type="number" step="0.001" value="0" /></label><label><input id="timecode-auto-start" type="checkbox" /> Auto-arm on LTC signal</label></div>
+          <p class="console-copy">Arm LTC or enable auto-arm to follow external audio timecode. Internal Play test uses the same master timeline. Seeking can catch up, reposition, reconstruct the active look, or restart the selected show.</p>
         </section>
         <section class="console-panel timeline-workspace" aria-label="Timecode timeline programming">
           <div class="timecode-editor-grid playback-timeline-grid">
             <section class="timecode-editor-block">
-              <div class="console-panel-heading"><div><p>Project timeline · absolute show time</p><h2>Place songs on the show clock</h2></div></div>
+              <div class="console-panel-heading"><div><p>Master project timeline · absolute show time</p><h2>Arrange shows on the production clock</h2></div><label>Zoom<input id="timecode-project-zoom" type="range" min="1" max="8" step="1" value="1" /></label></div>
+              <p class="console-copy">Drag a song card onto the track to place it, then drag the block to set its start time. The song's internal cue positions stay relative to its own zero.</p>
               <div id="timecode-project-sequence-list" class="timecode-sequence-list" aria-label="Song timelines available to place"></div>
               <select id="timecode-segment-sequence" class="visually-hidden" aria-label="Song timeline to place" tabindex="-1" required></select>
-              <form id="timecode-segment-form" class="timecode-inline-form"><label>Start at (HH:MM:SS:FF)<input id="timecode-segment-start" value="00:00:00:00" inputmode="numeric" required /></label><button class="console-button go-button" type="submit">Place selected song</button></form>
+              <form id="timecode-segment-form" class="timecode-inline-form"><label>Start at<input id="timecode-segment-start" value="00:00:00:00" inputmode="numeric" required /></label><label>Start mode<select id="timecode-segment-start-mode"><option value="absolute">Absolute time</option><option value="after-previous">After previous show</option></select></label><label>Gap · ms<input id="timecode-segment-gap" type="number" min="0" step="1" value="0" /></label><label>Trigger<select id="timecode-segment-trigger-mode"><option value="automatic">Automatic</option><option value="manual">Manual</option></select></label><button class="console-button go-button" type="submit">Place show</button></form>
               <div id="timecode-project-timeline" class="timecode-project-timeline"><p class="console-empty">Add a song timeline and place it on the show clock.</p></div>
               <div id="timecode-project-segments" class="timecode-event-list"></div>
             </section>
@@ -324,7 +422,7 @@
           <section class="console-panel timecode-settings" data-settings-category="timecode" aria-labelledby="timecode-settings-title">
             <div class="console-panel-heading"><div><p>Audio sync</p><h1 id="timecode-settings-title">SMPTE / LTC input</h1></div><span id="timecode-settings-status" class="console-count">Input stopped</span></div>
             <p class="console-copy">Connect the Mac's microphone or audio-interface input to a linear timecode feed. The decoder listens locally and does not stream microphone audio to WebGlow clients.</p>
-            <div class="console-form timecode-settings-form"><label>Frame rate<select id="timecode-frame-rate"><option value="23.976">23.976 fps</option><option value="24">24 fps</option><option value="25">25 fps</option><option value="29.97df">29.97 fps · drop-frame</option><option value="30">30 fps</option></select></label><label>Microphone input<select id="timecode-audio-device"><option value="">Default microphone</option></select></label><div><button id="timecode-refresh-devices" class="console-button subtle-button" type="button">Refresh inputs</button><button id="timecode-save-settings" class="console-button go-button" type="button">Save timecode settings</button><button id="timecode-start-input" class="console-button go-button" type="button">Start LTC monitor</button><button id="timecode-stop-input" class="console-button subtle-button" type="button" disabled>Stop monitor</button></div></div>
+            <div class="console-form timecode-settings-form"><label>Frame rate<select id="timecode-frame-rate"><option value="23.976">23.976 fps</option><option value="24">24 fps</option><option value="25">25 fps</option><option value="29.97df">29.97 fps · drop-frame</option><option value="29.97ndf">29.97 fps · non-drop-frame</option><option value="30">30 fps</option></select></label><label>Microphone input<select id="timecode-audio-device"><option value="">Default microphone</option></select></label><div><button id="timecode-refresh-devices" class="console-button subtle-button" type="button">Refresh inputs</button><button id="timecode-save-settings" class="console-button go-button" type="button">Save timecode settings</button><button id="timecode-start-input" class="console-button go-button" type="button">Start LTC monitor</button><button id="timecode-stop-input" class="console-button subtle-button" type="button" disabled>Stop monitor</button></div></div>
             <div class="timecode-monitor"><output id="timecode-settings-clock" class="timecode-clock">00:00:00:00</output><div class="timecode-meter"><span>Input level</span><meter id="timecode-input-level" min="0" max="1" value="0">0</meter><span id="timecode-input-detail">Choose an input, then start the monitor.</span></div></div>
             <div class="timecode-diagnostics">
               <div class="console-panel-heading"><div><p>Signal troubleshooting</p><h2>Decoder diagnostics</h2></div><button id="timecode-export-diagnostics" class="console-button subtle-button" type="button">Export diagnostics</button></div>
@@ -443,10 +541,10 @@
           </section>
           <section class="console-panel showfile-panel" data-settings-category="showfile">
             <div class="console-panel-heading"><div><p>Portable show data</p><h1>Save or load a showfile</h1></div></div>
-            <p class="console-copy">A showfile contains cues and stacks, song/project timecode timelines, configured fixtures and their current output, plus audience-section ordering. Portal accounts, server/API settings, and registered guest lights are kept separate.</p>
+            <p class="console-copy">A showfile contains cues and stacks, song/project timecode timelines, configured fixtures and their current output, plus audience-section ordering. Fixture groups, portal accounts, server/API settings, and registered guest lights are kept separate.</p>
             <label class="guest-toggle showfile-media-toggle"><input id="showfile-include-media" type="checkbox" /><span>Bundle media referenced by fixtures and cues inside the showfile (up to 200 MB)</span></label>
             <div class="showfile-actions"><button id="showfile-export" class="console-button go-button" type="button">Export showfile</button><label class="console-button subtle-button showfile-import-label">Load showfile<input id="showfile-import" type="file" accept=".wgshow,.json,application/json" /></label></div>
-            <p class="console-copy showfile-warning">Loading replaces this server’s cues, cue stacks, timecode timelines, configured fixtures, and section ordering. Existing guest registrations, portal access and server settings are preserved. WLED fixtures in the file may be updated.</p>
+            <p class="console-copy showfile-warning">Loading replaces this server’s cues, cue stacks, timecode timelines, configured fixtures, and section ordering. Existing guest registrations, fixture groups, portal access, and server settings are preserved. WLED fixtures in the file may be updated.</p>
           </section>
           </div>
         </div>

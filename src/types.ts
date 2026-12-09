@@ -160,9 +160,17 @@ export interface LightPatch {
 export interface SceneResource {
   id: string;
   name: string;
+  label?: string;
+  notes?: string;
   stackId: string;
-  ids: 'all' | string[];
+  ids: 'all' | 'guests' | string[];
   state: LightPatch;
+  /** Optional per-attribute fade and start delay, in milliseconds. */
+  attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
+  delayMs?: number;
+  fadeOutMs?: number;
+  followCueId?: string;
+  followDelayMs?: number;
   /** Recalculate phase spacing against the fixtures present at GO time. */
   scaleEffect?: boolean;
   effectDirection?: EffectDirection;
@@ -174,9 +182,16 @@ export interface SceneResource {
 export interface CreateSceneInput {
   id: string;
   name?: string;
+  label?: string;
+  notes?: string;
   stackId?: string;
-  ids: 'all' | string[];
+  ids: 'all' | 'guests' | string[];
   state: LightPatch;
+  attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
+  delayMs?: number;
+  fadeOutMs?: number;
+  followCueId?: string;
+  followDelayMs?: number;
   scaleEffect?: boolean;
   effectDirection?: EffectDirection;
 }
@@ -185,31 +200,92 @@ export interface CueStackResource {
   id: string;
   name: string;
   cueOrder: string[];
+  /** Relative cue triggers recorded for this stack, beginning at stack time zero. */
+  timelineEvents?: TimedCueEvent[];
+  timelineDurationMs?: number;
+  loop?: boolean;
+  loopCount?: number;
+  followStackId?: string;
+  updatedAt: string;
+}
+
+/** A saved operator group containing a fixed set of fixture IDs. */
+export interface FixtureGroupResource {
+  id: string;
+  name: string;
+  fixtureIds: string[];
   updatedAt: string;
 }
 
 export interface UpdateSceneInput {
   name?: string;
+  label?: string;
+  notes?: string;
   stackId?: string;
-  ids?: 'all' | string[];
+  ids?: 'all' | 'guests' | string[];
   state?: LightPatch;
+  attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
+  delayMs?: number;
+  fadeOutMs?: number;
+  followCueId?: string | null;
+  followDelayMs?: number;
   scaleEffect?: boolean;
   effectDirection?: EffectDirection;
 }
 
-export const TIMECODE_RATES = ['23.976', '24', '25', '29.97df', '30'] as const;
+export const TIMECODE_RATES = ['23.976', '24', '25', '29.97df', '29.97ndf', '30'] as const;
 export type TimecodeRate = (typeof TIMECODE_RATES)[number];
+
+export type CueAttribute = 'intensity' | 'colour' | 'effect' | 'media';
+
+export interface CueAttributeTiming {
+  fadeMs: number;
+  delayMs: number;
+}
+
+export type TimecodeEventType = 'cue' | 'stack' | 'chase' | 'hit' | 'blackout' | 'flash' | 'snapshot';
+export type TimelineDisplayMode = 'timecode' | 'minutes-seconds' | 'milliseconds' | 'bars-beats' | 'beat-relative';
+export type TimelineSnapMode = 'off' | 'grid' | 'frame' | 'beat' | 'bar' | 'marker';
+export type SeekBehavior = 'catch-up' | 'position-only' | 'reconstruct-state' | 'restart-show';
+export type TimecodeLossBehavior = 'hold' | 'stop' | 'blackout' | 'reconstruct-state';
+export type ChaseDirection = 'forward' | 'reverse' | 'bounce' | 'random';
+export type HitRetriggerPolicy = 'restart' | 'ignore' | 'queue' | 'extend' | 'overlap';
 
 export interface TimedCueEvent {
   id: string;
   frame: number;
-  cueId: string;
+  /** Millisecond-precision position; frame remains the SMPTE-compatible view. */
+  timeMs?: number;
+  type?: TimecodeEventType;
+  cueId?: string;
+  stackId?: string;
+  chaseId?: string;
+  hitId?: string;
+  /** Captured live output used by programmer-recording events. */
+  ids?: 'all' | 'guests' | string[];
+  state?: LightPatch;
+  label?: string;
+  durationMs?: number;
+}
+
+export interface TimecodeMarker {
+  id: string;
+  frame: number;
+  timeMs?: number;
+  name: string;
 }
 
 export interface TimecodeSequence {
   id: string;
   name: string;
   sourceStartFrame?: number;
+  stackIds?: string[];
+  triggerMode?: 'manual' | 'automatic';
+  loop?: boolean;
+  loopCount?: number;
+  endFrame?: number;
+  durationMs?: number;
+  markers?: TimecodeMarker[];
   events: TimedCueEvent[];
 }
 
@@ -217,6 +293,63 @@ export interface TimecodeSegment {
   id: string;
   sequenceId: string;
   startFrame: number;
+  startMs?: number;
+  endFrame?: number;
+  endMs?: number;
+  startMode?: 'absolute' | 'after-previous';
+  gapFrames?: number;
+  loopCount?: number;
+  triggerMode?: 'manual' | 'automatic';
+}
+
+export interface ChaseStep {
+  id: string;
+  state: LightPatch;
+  durationMs?: number;
+  transitionMs?: number;
+}
+
+export interface ChaseResource {
+  id: string;
+  name: string;
+  fixtureIds: 'all' | string[];
+  fixtureGroupId?: string;
+  /** Optional explicit playback order, before direction and bounce are applied. */
+  fixtureOrder?: string[];
+  steps: ChaseStep[];
+  direction: ChaseDirection;
+  bpm?: number;
+  rateMultiplier: number;
+  repetitions: number;
+  infinite: boolean;
+  width: number;
+  phase: number;
+  updatedAt: string;
+}
+
+export interface HitResource {
+  id: string;
+  name: string;
+  stackId?: string;
+  sourceCueId?: string;
+  ids: 'all' | 'guests' | string[];
+  state: LightPatch;
+  durationMs: number;
+  retriggerPolicy: HitRetriggerPolicy;
+  shortcut?: string;
+  notes?: string;
+  updatedAt: string;
+}
+
+/** A reusable one-shot programmer action that can be triggered from the UI or a shortcut. */
+export interface MacroResource {
+  id: string;
+  name: string;
+  ids: 'all' | 'guests' | string[];
+  state: LightPatch;
+  shortcut?: string;
+  notes?: string;
+  updatedAt: string;
 }
 
 /** Song-level cue timelines arranged on the external show timecode. */
@@ -224,6 +357,20 @@ export interface TimecodeProgram {
   frameRate: TimecodeRate;
   sequences: TimecodeSequence[];
   segments: TimecodeSegment[];
+  displayMode?: TimelineDisplayMode;
+  snapMode?: TimelineSnapMode;
+  gridMs?: number;
+  bpm?: number;
+  beatsPerBar?: number;
+  seekBehavior?: SeekBehavior;
+  timecodeLossBehavior?: TimecodeLossBehavior;
+  timecodeOffsetFrames?: number;
+  autoStart?: boolean;
+  markers?: TimecodeMarker[];
+  templates?: TimecodeSequence[];
+  chases?: ChaseResource[];
+  hits?: HitResource[];
+  macros?: MacroResource[];
 }
 
 export const DEFAULT_LIGHT_STATE: Omit<LightState, 'patternStartedAt'> = {

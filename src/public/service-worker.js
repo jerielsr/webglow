@@ -1,4 +1,4 @@
-const CACHE_NAME = "webglow-console-v14";
+const CACHE_NAME = "webglow-console-v17";
 const APP_ASSETS = [
   "/",
   "/app.html",

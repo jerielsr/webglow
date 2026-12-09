@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { ApiError } from './errors.js';
-import type { CreateSceneInput, CueStackResource, LightPatch, SceneResource, UpdateSceneInput } from './types.js';
+import type { CreateSceneInput, CueStackResource, LightPatch, SceneResource, TimedCueEvent, UpdateSceneInput } from './types.js';
 
 interface PersistedScenes {
   version: 1;
@@ -17,7 +17,7 @@ function cloneScene(scene: SceneResource): SceneResource {
   return {
     ...scene,
     stackId: scene.stackId || 'main',
-    ids: scene.ids === 'all' ? 'all' : [...scene.ids],
+    ids: typeof scene.ids === 'string' ? scene.ids : [...scene.ids],
     state: {
       ...scene.state,
       ...(scene.state.colors ? { colors: [...scene.state.colors] } : {}),
@@ -25,6 +25,15 @@ function cloneScene(scene: SceneResource): SceneResource {
       ...(scene.state.colorTransitions ? { colorTransitions: scene.state.colorTransitions.map((transition) => (transition as string) === 'ramp' ? 'ramp-up' : transition) } : {}),
     },
     ...(scene.scaleEffect === undefined ? {} : { scaleEffect: scene.scaleEffect }),
+    ...(scene.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(scene.attributeTimings) }),
+  };
+}
+
+function cloneStack(stack: CueStackResource): CueStackResource {
+  return {
+    ...stack,
+    cueOrder: [...stack.cueOrder],
+    ...(stack.timelineEvents === undefined ? {} : { timelineEvents: structuredClone(stack.timelineEvents) }),
   };
 }
 
@@ -40,7 +49,7 @@ function hasSceneShape(value: unknown): value is SceneResource {
   return (
     typeof scene.id === 'string' &&
     typeof scene.name === 'string' &&
-    (scene.ids === 'all' || (Array.isArray(scene.ids) && scene.ids.every((id) => typeof id === 'string'))) &&
+    (scene.ids === 'all' || scene.ids === 'guests' || (Array.isArray(scene.ids) && scene.ids.every((id) => typeof id === 'string'))) &&
     hasPatchShape(scene.state) &&
     typeof scene.revision === 'number' &&
     typeof scene.createdAt === 'string' &&
@@ -55,7 +64,12 @@ function hasStackShape(value: unknown): value is CueStackResource {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const stack = value as Partial<CueStackResource>;
   return typeof stack.id === 'string' && typeof stack.name === 'string' && typeof stack.updatedAt === 'string' &&
-    Array.isArray(stack.cueOrder) && stack.cueOrder.every((id) => typeof id === 'string');
+    Array.isArray(stack.cueOrder) && stack.cueOrder.every((id) => typeof id === 'string') &&
+    (stack.timelineEvents === undefined || Array.isArray(stack.timelineEvents)) &&
+    (stack.timelineDurationMs === undefined || typeof stack.timelineDurationMs === 'number') &&
+    (stack.loop === undefined || typeof stack.loop === 'boolean') &&
+    (stack.loopCount === undefined || typeof stack.loopCount === 'number') &&
+    (stack.followStackId === undefined || typeof stack.followStackId === 'string');
 }
 
 function sortScenes(left: SceneResource, right: SceneResource): number {
@@ -117,7 +131,7 @@ export class SceneStore {
   }
 
   async listStacks(): Promise<CueStackResource[]> {
-    return [...this.stacks.values()].map((stack) => ({ ...stack, cueOrder: [...stack.cueOrder] }));
+    return [...this.stacks.values()].map(cloneStack);
   }
 
   /** Atomically replace cues and stacks as one persisted showfile snapshot. */
@@ -126,7 +140,7 @@ export class SceneStore {
     const previousStacks = new Map([...this.stacks].map(([id, stack]) => [id, { ...stack, cueOrder: [...stack.cueOrder] }]));
     const previousActiveCue = this.activeScalableCueId;
     const nextScenes = new Map(scenes.map((scene) => [scene.id, cloneScene(scene)]));
-    const nextStacks = new Map(stacks.map((stack) => [stack.id, { ...stack, cueOrder: [...stack.cueOrder] }]));
+    const nextStacks = new Map(stacks.map((stack) => [stack.id, cloneStack(stack)]));
     if (!nextStacks.has('main')) nextStacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
     if (nextScenes.size !== scenes.length || nextStacks.size !== stacks.length + (stacks.some((stack) => stack.id === 'main') ? 0 : 1)) {
       throw new ApiError(400, 'invalid_showfile', 'Showfile cue and stack IDs must be unique.');
@@ -182,6 +196,25 @@ export class SceneStore {
     return { ...updated, cueOrder: [...updated.cueOrder] };
   }
 
+  async updateStack(id: string, input: Partial<Omit<CueStackResource, 'id' | 'name' | 'cueOrder' | 'updatedAt' | 'followStackId'>> & { followStackId?: string | null }): Promise<CueStackResource | undefined> {
+    const current = this.stacks.get(id);
+    if (!current) return undefined;
+    const updated = cloneStack({
+      ...current,
+      ...(input.timelineEvents === undefined ? {} : { timelineEvents: structuredClone(input.timelineEvents) }),
+      ...(input.timelineDurationMs === undefined ? {} : { timelineDurationMs: input.timelineDurationMs }),
+      ...(input.loop === undefined ? {} : { loop: input.loop }),
+      ...(input.loopCount === undefined ? {} : { loopCount: input.loopCount }),
+      ...(input.followStackId === undefined ? {} : input.followStackId === null ? { followStackId: undefined } : { followStackId: input.followStackId }),
+      updatedAt: new Date().toISOString(),
+    });
+    if (updated.followStackId === id) throw new ApiError(400, 'invalid_cue_stack', 'A cue stack cannot follow itself.');
+    const previous = cloneStack(current);
+    this.stacks.set(id, updated);
+    try { await this.persist(); } catch (error) { this.stacks.set(id, previous); throw error; }
+    return cloneStack(updated);
+  }
+
   async reorderStacks(ids: string[]): Promise<void> {
     const existing = [...this.stacks.values()];
     const rank = new Map(ids.map((id, index) => [id, index]));
@@ -215,6 +248,36 @@ export class SceneStore {
     return { ...stack, cueOrder: [...stack.cueOrder] };
   }
 
+  async pruneStackTimelineEvents(keep: (event: TimedCueEvent) => boolean, clearFollowStackId?: string): Promise<number> {
+    const previous = new Map([...this.stacks].map(([id, stack]) => [id, cloneStack(stack)]));
+    let removed = 0;
+    let changed = false;
+    for (const [id, stack] of this.stacks) {
+      const events = (stack.timelineEvents ?? []).filter((event) => {
+        const retain = keep(event);
+        if (!retain) removed += 1;
+        return retain;
+      });
+      const clearFollow = clearFollowStackId !== undefined && stack.followStackId === clearFollowStackId;
+      if (events.length !== (stack.timelineEvents ?? []).length || clearFollow) {
+        changed = true;
+        this.stacks.set(id, {
+          ...stack,
+          timelineEvents: events,
+          ...(clearFollow ? { followStackId: undefined } : {}),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+    if (!changed) return 0;
+    try { await this.persist(); } catch (error) {
+      this.stacks.clear();
+      for (const [id, stack] of previous) this.stacks.set(id, stack);
+      throw error;
+    }
+    return removed;
+  }
+
   async update(id: string, input: UpdateSceneInput): Promise<SceneResource | undefined> {
     const current = this.scenes.get(id);
     if (!current) return undefined;
@@ -228,11 +291,18 @@ export class SceneStore {
     const updated: SceneResource = {
       ...current,
       ...(input.name === undefined ? {} : { name: input.name }),
+      ...(input.label === undefined ? {} : { label: input.label }),
+      ...(input.notes === undefined ? {} : { notes: input.notes }),
       stackId: targetStackId,
-      ...(input.ids === undefined ? {} : { ids: input.ids === 'all' ? 'all' : [...input.ids] }),
-      ...(input.state === undefined ? {} : { state: { ...input.state } }),
+      ...(input.ids === undefined ? {} : { ids: typeof input.ids === 'string' ? input.ids : [...input.ids] }),
+      ...(input.state === undefined ? {} : { state: { ...current.state, ...input.state } }),
       ...(input.scaleEffect === undefined ? {} : { scaleEffect: input.scaleEffect }),
       ...(input.effectDirection === undefined ? {} : { effectDirection: input.effectDirection }),
+      ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),
+      ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
+      ...(input.fadeOutMs === undefined ? {} : { fadeOutMs: input.fadeOutMs }),
+      ...(input.followCueId === undefined ? {} : input.followCueId === null ? { followCueId: undefined } : { followCueId: input.followCueId }),
+      ...(input.followDelayMs === undefined ? {} : { followDelayMs: input.followDelayMs }),
       revision: current.revision + 1,
       updatedAt: new Date().toISOString(),
     };
@@ -273,9 +343,16 @@ export class SceneStore {
     const scene: SceneResource = {
       id: input.id,
       name: input.name ?? 'Cue ' + input.id,
+      ...(input.label === undefined ? {} : { label: input.label }),
+      ...(input.notes === undefined ? {} : { notes: input.notes }),
       stackId: input.stackId ?? 'main',
-      ids: input.ids === 'all' ? 'all' : [...input.ids],
+      ids: typeof input.ids === 'string' ? input.ids : [...input.ids],
       state: { ...input.state },
+      ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),
+      ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
+      ...(input.fadeOutMs === undefined ? {} : { fadeOutMs: input.fadeOutMs }),
+      ...(input.followCueId === undefined ? {} : { followCueId: input.followCueId }),
+      ...(input.followDelayMs === undefined ? {} : { followDelayMs: input.followDelayMs }),
       ...(input.scaleEffect === undefined ? {} : { scaleEffect: input.scaleEffect }),
       ...(input.effectDirection === undefined ? {} : { effectDirection: input.effectDirection }),
       revision: 0,
@@ -305,14 +382,19 @@ export class SceneStore {
     this.scenes.delete(id);
     const stack = this.stacks.get(scene.stackId);
     const previousOrder = stack ? [...stack.cueOrder] : [];
+    const previousTimeline = stack?.timelineEvents ? structuredClone(stack.timelineEvents) : undefined;
     if (stack) stack.cueOrder = stack.cueOrder.filter((cueId) => cueId !== id);
+    if (stack?.timelineEvents) stack.timelineEvents = stack.timelineEvents.filter((event) => (event.type ?? 'cue') !== 'cue' || event.cueId !== id);
     const previousActive = this.activeScalableCueId;
     if (this.activeScalableCueId === id) this.activeScalableCueId = undefined;
     try {
       await this.persist();
     } catch (error) {
       this.scenes.set(id, scene);
-      if (stack) stack.cueOrder = previousOrder;
+      if (stack) {
+        stack.cueOrder = previousOrder;
+        if (previousTimeline) stack.timelineEvents = previousTimeline;
+      }
       this.activeScalableCueId = previousActive;
       throw error;
     }
@@ -323,7 +405,7 @@ export class SceneStore {
     const previous = new Map([...this.scenes].map(([id, scene]) => [id, cloneScene(scene)]));
     let changed = 0;
     for (const [id, scene] of this.scenes) {
-      if (scene.ids === 'all' || !scene.ids.includes(fixtureId)) continue;
+      if (typeof scene.ids === 'string' || !scene.ids.includes(fixtureId)) continue;
       this.scenes.set(id, { ...scene, ids: scene.ids.filter((target) => target !== fixtureId), revision: scene.revision + 1, updatedAt: new Date().toISOString() });
       changed += 1;
     }

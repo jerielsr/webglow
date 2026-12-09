@@ -22,9 +22,9 @@ import { Metrics } from './metrics.js';
 import { PortalAuth } from './portal-auth.js';
 import { SceneStore } from './scene-store.js';
 import { SettingsStore } from './settings-store.js';
-import { SHOWFILE_FORMAT, SHOWFILE_MAX_MEDIA_BYTES, mediaContentType, validateShowfile } from './showfile.js';
-import { TimecodeStore } from './timecode-store.js';
-import { DEFAULT_LIGHT_STATE, PATTERNS, type LightPatch, type LightResource } from './types.js';
+import { SHOWFILE_FORMAT, SHOWFILE_MAX_MEDIA_BYTES, mediaContentType, validateShowPackage, validateShowfile } from './showfile.js';
+import { getRateInfo, TimecodeStore } from './timecode-store.js';
+import { DEFAULT_LIGHT_STATE, PATTERNS, type ChaseResource, type HitResource, type LightPatch, type LightResource, type SceneResource, type TimedCueEvent, type TimecodeProgram } from './types.js';
 import { WledClient } from './wled-client.js';
 import {
   validateBatchLightPatch,
@@ -219,6 +219,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   let guestOutboundWebsocketBytes = 0;
   let guestExpiryTimer: NodeJS.Timeout | undefined;
   let activeScalableCueId: string | null = scenes.getActiveScalableCue() ?? null;
+  let cueApplyGeneration = 0;
+  const followCueTimers = new Map<string, NodeJS.Timeout>();
+  const chasePlayback = new Map<string, {
+    timer: NodeJS.Timeout | null;
+    stepIndex: number;
+    iteration: number;
+    direction: 1 | -1;
+    fixtureIndex: number;
+    activeFixtureIds: string[];
+    fixtureIds: string[];
+    baseline: Array<{ id: string; patch: LightPatch }>;
+    paused: boolean;
+    bpm: number;
+  }>();
+  const chaseTapTimes = new Map<string, number>();
+  const hitPlayback = new Map<string, {
+    timer: NodeJS.Timeout | null;
+    activeUntil: number;
+    baseline: Array<{ id: string; patch: LightPatch }>;
+    queue: number;
+  }>();
+  const timecodeTransientRuns = new Map<string, { timer: NodeJS.Timeout | null; baseline: Array<{ id: string; patch: LightPatch }> }>();
   let historyBaseline = new Map((await store.list()).map((light) => [light.id, historyLightState(light)]));
   const undoTransitions: Array<{ beforeState: HistoryFixtureState[]; afterState: HistoryFixtureState[] }> = [];
   const redoTransitions: Array<{ beforeState: HistoryFixtureState[]; afterState: HistoryFixtureState[] }> = [];
@@ -397,11 +419,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const lastSeen = Date.parse(light.guest?.lastSeenAt ?? light.guest?.registeredAt ?? '');
       return Number.isFinite(lastSeen) && lastSeen < cutoff;
     });
-    await Promise.all(expired.map(async (light) => {
+    for (const light of expired) {
       await store.remove(light.id);
       await scenes.removeFixture(light.id);
+      await settings.removeFixtureFromGroups(light.id);
       await recordHistory({ action: 'Guest expiry', summary: 'Removed inactive guest ' + (light.guest?.displayName ?? light.name), fixtureIds: [light.id] });
-    }));
+    }
     if (expired.length) await applyActiveScalableCue();
     return expired.length;
   }
@@ -534,18 +557,473 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   async function applyActiveScalableCue(): Promise<void> {
     if (!activeScalableCueId) return;
     const scene = await scenes.get(activeScalableCueId);
-    if (!scene || scene.ids !== 'all' || !scene.scaleEffect) {
+    if (!scene || (scene.ids !== 'all' && scene.ids !== 'guests') || !scene.scaleEffect) {
       activeScalableCueId = null;
       await scenes.setActiveScalableCue(undefined);
       return;
     }
-    const lights = await store.list();
+    const allLights = await store.list();
+    const lights = scene.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights;
     const count = Math.max(1, lights.length);
     const ordered = await arrangeFixtureIds(lights.map((light) => light.id), scene.effectDirection ?? 'forward');
     await updateLights(ordered.map((id, index) => ({
       id,
       patch: { ...scene.state, phaseOffset: index / count },
     })));
+  }
+
+  async function applyCueOutput(scene: SceneResource): Promise<{ lights: LightResource[]; targetIds: string[] }> {
+    const allLights = await store.list();
+    const candidateIds = scene.ids === 'all'
+      ? allLights.map((light) => light.id)
+      : scene.ids === 'guests'
+        ? allLights.filter((light) => light.guest).map((light) => light.id)
+        : scene.ids;
+    const orderedTargetIds = await arrangeFixtureIds(candidateIds, scene.effectDirection ?? 'forward');
+    const existing = await Promise.all(orderedTargetIds.map((lightId) => store.get(lightId)));
+    const missing = orderedTargetIds.filter((_, index) => !existing[index]);
+    if (missing.length) throw new ApiError(409, 'cue_targets_missing', 'This cue includes lights that no longer exist.', { ids: missing });
+
+    const groups = {
+      intensity: ['on', 'brightness'],
+      colour: ['color', 'colors', 'colorTransition', 'colorTransitions', 'colorStepMs'],
+      effect: ['pattern', 'speed', 'layers'],
+      media: ['mediaUrl', 'mediaKind', 'mediaOpacity'],
+    } as const;
+    const basePatch: LightPatch = { ...scene.state };
+    const delayed: Array<{ patch: LightPatch; delayMs: number }> = [];
+    for (const [groupName, fields] of Object.entries(groups) as Array<[keyof typeof groups, readonly string[]]>) {
+      const timing = scene.attributeTimings?.[groupName];
+      if (!timing) continue;
+      const patch: LightPatch = { fadeMs: timing.fadeMs };
+      for (const field of fields) {
+        if (Object.prototype.hasOwnProperty.call(scene.state, field)) {
+          (patch as Record<string, unknown>)[field] = (scene.state as Record<string, unknown>)[field];
+          delete (basePatch as Record<string, unknown>)[field];
+        }
+      }
+      if (Object.keys(patch).some((key) => key !== 'fadeMs')) delayed.push({ patch, delayMs: (scene.delayMs ?? 0) + timing.delayMs });
+    }
+    const baseFade = basePatch.fadeMs ?? 0;
+    delete basePatch.fadeMs;
+    const actions = [...(Object.keys(basePatch).length ? [{ patch: { ...basePatch, fadeMs: baseFade }, delayMs: scene.delayMs ?? 0 }] : []), ...delayed];
+    const generation = ++cueApplyGeneration;
+    const run = async (patch: LightPatch) => {
+      const hasEffect = patch.pattern !== undefined && patch.pattern !== 'solid';
+      await updateLights(orderedTargetIds.map((lightId, index) => ({
+        id: lightId,
+        patch: { ...patch, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) },
+      })));
+    };
+    const immediate = actions.filter((action) => action.delayMs === 0);
+    const later = actions.filter((action) => action.delayMs > 0);
+    await Promise.all(immediate.map((action) => run(action.patch)));
+    for (const action of later) {
+      const timer = setTimeout(() => {
+        if (generation !== cueApplyGeneration) return;
+        void run(action.patch).catch((error) => app.log.error({ err: error, cueId: scene.id }, 'Delayed cue attribute could not be applied.'));
+      }, action.delayMs);
+      timer.unref?.();
+    }
+    return { lights: await store.list(), targetIds: orderedTargetIds };
+  }
+
+  async function executeCue(scene: SceneResource, source: 'manual' | 'follow' | 'timecode' = 'manual'): Promise<LightResource[]> {
+    const previousFollow = followCueTimers.get(scene.stackId);
+    if (previousFollow) clearTimeout(previousFollow);
+    followCueTimers.delete(scene.stackId);
+    const { lights, targetIds } = await applyCueOutput(scene);
+    activeScalableCueId = (scene.ids === 'all' || scene.ids === 'guests') && scene.scaleEffect ? scene.id : null;
+    await scenes.setActiveScalableCue(activeScalableCueId ?? undefined);
+    await recordHistory({ action: source === 'follow' ? 'Cue follow' : 'Cue GO', summary: 'Ran Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
+
+    if (scene.followCueId) {
+      const followId = scene.followCueId;
+      const timer = setTimeout(() => {
+        followCueTimers.delete(scene.stackId);
+        void scenes.get(followId).then((followCue) => followCue ? executeCue(followCue, 'follow') : undefined)
+          .catch((error) => app.log.error({ err: error, cueId: followId }, 'Cue follow could not be triggered.'));
+      }, scene.followDelayMs ?? 0);
+      timer.unref?.();
+      followCueTimers.set(scene.stackId, timer);
+    }
+    return lights;
+  }
+
+  async function ensureValidCueFollow(cueId: string, followCueId?: string): Promise<void> {
+    if (!followCueId) return;
+    if (cueId === followCueId) throw new ApiError(400, 'invalid_cue_follow', 'A cue cannot follow itself.');
+    const known = new Map((await scenes.list()).map((cue) => [cue.id, cue.followCueId]));
+    const visited = new Set([cueId]);
+    let current: string | undefined = followCueId;
+    while (current) {
+      if (visited.has(current)) throw new ApiError(400, 'invalid_cue_follow', 'Cue follow-on links cannot form a loop.', { cueId, followCueId });
+      visited.add(current);
+      current = known.get(current);
+      if (visited.size > 1_000) break;
+    }
+  }
+
+  function statePatchFromLight(light: LightResource): LightPatch {
+    return {
+      on: light.state.on,
+      brightness: light.state.brightness,
+      color: light.state.color,
+      ...(light.state.colors ? { colors: [...light.state.colors] } : {}),
+      ...(light.state.colorTransition ? { colorTransition: light.state.colorTransition } : {}),
+      ...(light.state.colorTransitions ? { colorTransitions: [...light.state.colorTransitions] } : {}),
+      ...(light.state.colorStepMs === undefined ? {} : { colorStepMs: light.state.colorStepMs }),
+      pattern: light.state.pattern,
+      speed: light.state.speed,
+      fadeMs: light.state.fadeMs,
+      phaseOffset: light.state.phaseOffset,
+      ...(light.state.mediaUrl ? { mediaUrl: light.state.mediaUrl } : { mediaUrl: null }),
+      ...(light.state.mediaKind ? { mediaKind: light.state.mediaKind } : { mediaKind: null }),
+      ...(light.state.mediaOpacity === undefined ? {} : { mediaOpacity: light.state.mediaOpacity }),
+      ...(light.state.layers ? { layers: structuredClone(light.state.layers) } : {}),
+    };
+  }
+
+  async function chaseFixtureIds(chase: ChaseResource): Promise<string[]> {
+    let ids = chase.fixtureIds === 'all' ? (await store.list()).map((light) => light.id) : [...chase.fixtureIds];
+    if (chase.fixtureGroupId) {
+      const group = settings.getPublicSettings().fixtureGroups?.find((candidate) => candidate.id === chase.fixtureGroupId);
+      if (!group) throw new ApiError(404, 'chase_group_not_found', 'The chase fixture group no longer exists.', { fixtureGroupId: chase.fixtureGroupId });
+      ids = [...group.fixtureIds];
+    }
+    const known = new Set((await store.list()).map((light) => light.id));
+    ids = ids.filter((id) => known.has(id));
+    if (chase.fixtureOrder?.length) {
+      const explicit = chase.fixtureOrder.filter((id) => ids.includes(id));
+      const ordered = [...explicit, ...ids.filter((id) => !explicit.includes(id))];
+      if (chase.direction === 'random') return ordered.sort(() => Math.random() - 0.5);
+      return ordered;
+    }
+    const direction = chase.direction === 'random' ? 'random' : 'forward';
+    return arrangeFixtureIds(ids, direction);
+  }
+
+  async function applyChaseStep(chaseId: string): Promise<void> {
+    const chase = (timecode.get().chases ?? []).find((candidate) => candidate.id === chaseId);
+    const playback = chasePlayback.get(chaseId);
+    if (!chase || !playback || playback.paused) return;
+    if (!chase.infinite && playback.iteration >= playback.fixtureIds.length * chase.steps.length * chase.repetitions) {
+      await stopChase(chaseId, true);
+      return;
+    }
+    const stepIndex = (playback.stepIndex + 1) % chase.steps.length;
+    playback.stepIndex = stepIndex;
+    const step = chase.steps[stepIndex];
+    const count = Math.max(1, Math.min(chase.width, playback.fixtureIds.length));
+    const nextActive = Array.from({ length: count }, (_, offset) => playback.fixtureIds[(playback.fixtureIndex + offset) % playback.fixtureIds.length]);
+    const nextSet = new Set(nextActive);
+    const leaving = playback.activeFixtureIds.filter((id) => !nextSet.has(id));
+    await Promise.all([
+      ...(leaving.length ? [updateLights(leaving.map((id) => ({ id, patch: { on: false, fadeMs: step.transitionMs ?? 0 } })))] : []),
+      updateLights(nextActive.map((id) => ({ id, patch: { on: true, ...step.state, fadeMs: step.transitionMs ?? step.state.fadeMs ?? 0 } }))),
+    ]);
+    playback.activeFixtureIds = nextActive;
+    playback.iteration += 1;
+    const fixtureCount = playback.fixtureIds.length;
+    if (fixtureCount > 1) {
+      const direction = playback.direction;
+      let nextIndex = playback.fixtureIndex + direction;
+      if (chase.direction === 'bounce' && (nextIndex < 0 || nextIndex >= fixtureCount)) {
+        playback.direction = direction === 1 ? -1 : 1;
+        nextIndex = playback.fixtureIndex + playback.direction;
+      }
+      playback.fixtureIndex = (nextIndex + fixtureCount) % fixtureCount;
+    }
+    const baseBpm = chase.bpm ?? playback.bpm;
+    const stepMs = step.durationMs ?? (60_000 / baseBpm);
+    const interval = Math.max(20, Math.round(stepMs * baseBpm / playback.bpm / chase.rateMultiplier));
+    playback.timer = setTimeout(() => { void applyChaseStep(chaseId).catch((error) => app.log.error({ err: error, chaseId }, 'Chase step failed.')); }, interval);
+    playback.timer.unref?.();
+  }
+
+  async function startChase(chase: ChaseResource, seekOffsetMs = 0): Promise<void> {
+    const current = chasePlayback.get(chase.id);
+    if (current) {
+      if (current.paused) {
+        current.paused = false;
+        await applyChaseStep(chase.id);
+      }
+      return;
+    }
+    const fixtureIds = await chaseFixtureIds(chase);
+    if (!fixtureIds.length) throw new ApiError(409, 'chase_empty', 'The chase has no connected fixtures to control.');
+    const fixtures = await Promise.all(fixtureIds.map((id) => store.get(id)));
+    const baseline = fixtures.filter((light): light is LightResource => Boolean(light)).map((light) => ({ id: light.id, patch: statePatchFromLight(light) }));
+    const phase = Math.min(fixtureIds.length - 1, Math.round(chase.phase * fixtureIds.length));
+    let actionCount = 0;
+    let elapsedMs = 0;
+    const baseBpm = chase.bpm ?? (timecode.get().bpm ?? 120);
+    const maximumActions = chase.infinite ? 1_000_000 : fixtureIds.length * chase.steps.length * chase.repetitions;
+    while (actionCount < maximumActions) {
+      const step = chase.steps[actionCount % chase.steps.length];
+      const actionDuration = (step.durationMs ?? 60_000 / baseBpm) / chase.rateMultiplier;
+      if (elapsedMs + actionDuration > seekOffsetMs) break;
+      elapsedMs += actionDuration;
+      actionCount += 1;
+    }
+    if (!chase.infinite && actionCount >= maximumActions) return;
+    let fixtureIndex = phase;
+    let direction: 1 | -1 = chase.direction === 'reverse' ? -1 : 1;
+    for (let step = 0; step < actionCount && fixtureIds.length > 1; step += 1) {
+      let next = fixtureIndex + direction;
+      if (chase.direction === 'bounce' && (next < 0 || next >= fixtureIds.length)) {
+        direction = direction === 1 ? -1 : 1;
+        next = fixtureIndex + direction;
+      }
+      fixtureIndex = (next + fixtureIds.length) % fixtureIds.length;
+    }
+    chasePlayback.set(chase.id, {
+      timer: null,
+      stepIndex: (actionCount - 1 + chase.steps.length) % chase.steps.length,
+      iteration: actionCount,
+      direction,
+      fixtureIndex,
+      activeFixtureIds: [],
+      fixtureIds,
+      baseline,
+      paused: false,
+      bpm: baseBpm,
+    });
+    await applyChaseStep(chase.id);
+  }
+
+  async function stopChase(chaseId: string, restore: boolean): Promise<void> {
+    const playback = chasePlayback.get(chaseId);
+    if (!playback) return;
+    if (playback.timer) clearTimeout(playback.timer);
+    chasePlayback.delete(chaseId);
+    if (restore && playback.baseline.length) {
+      const existing = new Set((await store.list()).map((light) => light.id));
+      await updateLights(playback.baseline.filter((item) => existing.has(item.id)).map((item) => ({ id: item.id, patch: item.patch })));
+    }
+  }
+
+  async function triggerHit(hit: HitResource): Promise<{ active: boolean; policy: string }> {
+    const existingRun = hitPlayback.get(hit.id);
+    const now = Date.now();
+    if (existingRun) {
+      if (hit.retriggerPolicy === 'ignore') return { active: true, policy: hit.retriggerPolicy };
+      if (hit.retriggerPolicy === 'queue') {
+        existingRun.queue += 1;
+        return { active: true, policy: hit.retriggerPolicy };
+      }
+      if (hit.retriggerPolicy === 'extend') {
+        existingRun.activeUntil += hit.durationMs;
+        if (existingRun.timer) clearTimeout(existingRun.timer);
+        existingRun.timer = setTimeout(() => { void releaseHit(hit.id).catch((error) => app.log.error({ err: error, hitId: hit.id }, 'Hit release failed.')); }, Math.max(0, existingRun.activeUntil - now));
+        existingRun.timer.unref?.();
+        return { active: true, policy: hit.retriggerPolicy };
+      }
+      if (hit.retriggerPolicy === 'overlap') existingRun.activeUntil = Math.max(existingRun.activeUntil, now + hit.durationMs);
+      if (existingRun.timer) clearTimeout(existingRun.timer);
+    }
+    const allLights = await store.list();
+    const selected = hit.ids === 'all' ? allLights : hit.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights.filter((light) => hit.ids.includes(light.id));
+    if (!selected.length) throw new ApiError(409, 'hit_empty', 'The hit has no connected fixtures to control.');
+    const baseline = existingRun?.baseline ?? selected.map((light) => ({ id: light.id, patch: statePatchFromLight(light) }));
+    const run = existingRun ?? { timer: null, activeUntil: 0, baseline, queue: 0 };
+    run.activeUntil = hit.retriggerPolicy === 'overlap' ? Math.max(run.activeUntil, now + hit.durationMs) : now + hit.durationMs;
+    run.baseline = baseline;
+    hitPlayback.set(hit.id, run);
+    await updateLights(selected.map((light) => ({ id: light.id, patch: { on: true, ...hit.state, fadeMs: hit.state.fadeMs ?? 0 } })));
+    run.timer = setTimeout(() => { void releaseHit(hit.id).catch((error) => app.log.error({ err: error, hitId: hit.id }, 'Hit release failed.')); }, Math.max(0, run.activeUntil - now));
+    run.timer.unref?.();
+    return { active: true, policy: hit.retriggerPolicy };
+  }
+
+  async function releaseHit(hitId: string): Promise<void> {
+    const run = hitPlayback.get(hitId);
+    if (!run) return;
+    const remaining = Math.max(0, run.activeUntil - Date.now());
+    if (remaining > 0) {
+      run.timer = setTimeout(() => { void releaseHit(hitId).catch((error) => app.log.error({ err: error, hitId }, 'Hit release failed.')); }, remaining);
+      run.timer.unref?.();
+      return;
+    }
+    const existing = new Set((await store.list()).map((light) => light.id));
+    await updateLights(run.baseline.filter((item) => existing.has(item.id)).map((item) => ({ id: item.id, patch: item.patch })));
+    hitPlayback.delete(hitId);
+    if (run.queue > 0) {
+      const hit = (timecode.get().hits ?? []).find((candidate) => candidate.id === hitId);
+      if (hit) {
+        const queuedRemaining = run.queue - 1;
+        await triggerHit(hit);
+        const nextRun = hitPlayback.get(hitId);
+        if (nextRun) nextRun.queue = queuedRemaining;
+        return;
+      }
+    }
+  }
+
+  async function applyTimecodeTransient(key: string, patch: LightPatch, durationMs: number, elapsedMs = 0, targetIds: 'all' | 'guests' | string[] = 'all'): Promise<void> {
+    const existingRun = timecodeTransientRuns.get(key);
+    const lights = await store.list();
+    const selectedLights = targetIds === 'all' ? lights : targetIds === 'guests' ? lights.filter((light) => light.guest) : lights.filter((light) => targetIds.includes(light.id));
+    const baseline = existingRun?.baseline ?? selectedLights.map((light) => ({ id: light.id, patch: statePatchFromLight(light) }));
+    if (existingRun?.timer) clearTimeout(existingRun.timer);
+    if (existingRun) timecodeTransientRuns.delete(key);
+    const remainingMs = Math.max(0, durationMs - elapsedMs);
+    if (durationMs > 0 && remainingMs <= 0) return;
+    await updateLights(selectedLights.map((light) => ({ id: light.id, patch: { on: true, ...patch, fadeMs: patch.fadeMs ?? 0 } })));
+    if (durationMs <= 0) return;
+    const run = { timer: null as NodeJS.Timeout | null, baseline };
+    run.timer = setTimeout(() => {
+      timecodeTransientRuns.delete(key);
+      void store.list().then((current) => {
+        const ids = new Set(current.map((light) => light.id));
+        return updateLights(run.baseline.filter((item) => ids.has(item.id)).map((item) => ({ id: item.id, patch: item.patch })));
+      }).catch((error) => app.log.error({ err: error, eventId: key }, 'Timecode transient effect could not be released.'));
+    }, remainingMs);
+    run.timer.unref?.();
+    timecodeTransientRuns.set(key, run);
+  }
+
+  async function reconstructTimecodeState(frame: number, selectedSequenceId?: string, selectedLocalFrame?: number): Promise<LightResource[]> {
+    const program: TimecodeProgram = timecode.get();
+    const rate = getRateInfo(program.frameRate);
+    const fps = rate.actual;
+    const dayFrames = rate.nominal * 86_400 - rate.drop * (1_440 - 144);
+    const targetFrame = ((frame % dayFrames) + dayFrames) % dayFrames;
+    const targetMs = targetFrame * 1_000 / fps;
+    const sequenceById = new Map(program.sequences.map((sequence) => [sequence.id, sequence]));
+    const sceneById = new Map((await scenes.list()).map((scene) => [scene.id, scene]));
+    const stackById = new Map((await scenes.listStacks()).map((stack) => [stack.id, stack]));
+    type ScheduledAction = { atMs: number; event: TimedCueEvent; sequenceName: string };
+    const actions: ScheduledAction[] = [];
+    const durationOf = (sequence: TimecodeProgram['sequences'][number]) => sequence.durationMs
+      ?? (Number.isFinite(sequence.endFrame) ? sequence.endFrame! * 1_000 / fps : Math.max(1_000, ...sequence.events.map((event) => (event.timeMs ?? event.frame * 1_000 / fps) + 1_000)));
+    const addEvent = (event: TimedCueEvent, atMs: number, elapsedMs: number, sequenceName: string, depth = 0) => {
+      if (event.type !== 'stack') {
+        actions.push({ atMs, event, sequenceName });
+        return;
+      }
+      if (depth >= 16 || !event.stackId || elapsedMs < 0) return;
+      const stack = stackById.get(event.stackId);
+      if (!stack) return;
+      const stackEvents: TimedCueEvent[] = stack.timelineEvents?.length
+        ? stack.timelineEvents
+        : (stack.cueOrder ?? []).map((cueId, index) => ({ id: `${stack.id}-cue-${index}`, frame: 0, timeMs: index * 1_000, type: 'cue', cueId }));
+      const lastEventMs = Math.max(0, ...stackEvents.map((stackEvent) => stackEvent.timeMs ?? stackEvent.frame * 1_000 / fps));
+      const durationMs = Math.max(1, Number(stack.timelineDurationMs) || lastEventMs + 1_000);
+      const loops = stack.loop ? (stack.loopCount ? Math.min(stack.loopCount, 1_000) : Number.POSITIVE_INFINITY) : 1;
+      const currentLoop = Number.isFinite(loops) ? Math.min(Math.floor(elapsedMs / durationMs), loops - 1) : Math.floor(elapsedMs / durationMs);
+      const lastLoop = Math.max(0, currentLoop);
+      const firstLoop = Math.max(0, lastLoop - 999);
+      for (let loopIndex = firstLoop; loopIndex <= lastLoop; loopIndex += 1) {
+        const localInLoop = loopIndex < currentLoop ? durationMs : Math.min(durationMs, elapsedMs - loopIndex * durationMs);
+        for (const stackEvent of stackEvents) {
+          const offsetMs = stackEvent.timeMs ?? stackEvent.frame * 1_000 / fps;
+          if (offsetMs > localInLoop) continue;
+          const childEvent = { ...stackEvent, type: stackEvent.type ?? 'cue', id: `${event.id}:${stack.id}:${loopIndex}:${stackEvent.id}` };
+          addEvent(childEvent, atMs + loopIndex * durationMs + offsetMs, targetMs - (atMs + loopIndex * durationMs + offsetMs), `${sequenceName} · ${stack.name}`, depth + 1);
+        }
+      }
+      if (Number.isFinite(loops) && stack.followStackId && elapsedMs >= durationMs * loops) {
+        const followAtMs = atMs + durationMs * loops;
+        addEvent({ id: `${event.id}:${stack.id}:follow`, frame: 0, type: 'stack', stackId: stack.followStackId }, followAtMs, targetMs - followAtMs, `${sequenceName} · ${stack.name}`, depth + 1);
+      }
+    };
+    const collectSequence = (sequence: TimecodeProgram['sequences'][number], localMs: number, baseMs: number, sequenceName: string, requestedLoops: number | undefined) => {
+      const durationMs = Math.max(1, durationOf(sequence));
+      const shouldLoop = sequence.loop === true || (requestedLoops !== undefined && requestedLoops > 1);
+      const configuredLoops = requestedLoops ?? sequence.loopCount ?? 0;
+      const totalLoops = shouldLoop ? (configuredLoops > 0 ? Math.min(configuredLoops, 1_000) : Number.POSITIVE_INFINITY) : 1;
+      const currentLoop = shouldLoop ? Math.floor(localMs / durationMs) : 0;
+      const boundedLoop = Number.isFinite(totalLoops) ? Math.min(currentLoop, Math.max(0, totalLoops - 1)) : currentLoop;
+      const boundedLocalMs = Number.isFinite(totalLoops) && localMs >= durationMs * totalLoops ? durationMs : localMs;
+      const firstLoop = shouldLoop ? Math.max(0, boundedLoop - 1) : 0;
+      const lastLoop = shouldLoop ? boundedLoop : 0;
+      for (let loopIndex = firstLoop; loopIndex <= lastLoop; loopIndex += 1) {
+        const localInLoop = loopIndex < boundedLoop ? durationMs : Math.max(0, boundedLocalMs - loopIndex * durationMs);
+        for (const event of sequence.events) {
+          const eventMs = event.timeMs ?? event.frame * 1_000 / fps;
+          if (eventMs > localInLoop) continue;
+          const atMs = baseMs + loopIndex * durationMs + eventMs;
+          addEvent({ ...event, type: event.type ?? 'cue' }, atMs, targetMs - atMs, sequenceName);
+        }
+      }
+    };
+
+    if (selectedSequenceId) {
+      const sequence = sequenceById.get(selectedSequenceId);
+      if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected show does not exist.');
+      const localFrame = Math.max(0, selectedLocalFrame ?? targetFrame);
+      const localMs = localFrame * 1_000 / fps;
+      collectSequence(sequence, localMs, targetMs - localMs, sequence.name, undefined);
+    } else {
+      for (const segment of program.segments) {
+        const sequence = sequenceById.get(segment.sequenceId);
+        if (!sequence || segment.triggerMode === 'manual') continue;
+        const startFrame = segment.startMs === undefined ? segment.startFrame : segment.startMs * fps / 1_000;
+        let localFrame = targetFrame - startFrame;
+        if (localFrame < -dayFrames / 2) localFrame += dayFrames;
+        if (localFrame < 0) continue;
+        if (segment.endMs !== undefined) localFrame = Math.min(localFrame, (segment.endMs - (segment.startMs ?? startFrame * 1_000 / fps)) * fps / 1_000);
+        else if (segment.endFrame !== undefined) localFrame = Math.min(localFrame, segment.endFrame - startFrame);
+        const localMs = Math.max(0, localFrame * 1_000 / fps);
+        const baseMs = targetMs - localMs;
+        collectSequence(sequence, localMs, baseMs, sequence.name, segment.loopCount);
+      }
+    }
+    actions.sort((left, right) => left.atMs - right.atMs);
+
+    for (const [key, run] of timecodeTransientRuns) {
+      if (run.timer) clearTimeout(run.timer);
+      await updateLights(run.baseline.map((item) => ({ id: item.id, patch: item.patch })));
+      timecodeTransientRuns.delete(key);
+    }
+    for (const chaseId of [...chasePlayback.keys()]) await stopChase(chaseId, true);
+    for (const [hitId, run] of hitPlayback) {
+      if (run.timer) clearTimeout(run.timer);
+      await updateLights(run.baseline.map((item) => ({ id: item.id, patch: item.patch })));
+      hitPlayback.delete(hitId);
+    }
+
+    const lights = await store.list();
+    const patches = new Map<string, LightPatch>();
+    const activeEffects: Array<{ key: string; atMs: number; patch: LightPatch; durationMs: number; elapsedMs: number; ids: 'all' | 'guests' | string[] }> = [];
+    const activeChases: Array<{ chase: ChaseResource; elapsedMs: number; atMs: number }> = [];
+    const knownLightIds = new Set(lights.map((light) => light.id));
+    const targetIds = (ids: SceneResource['ids']): string[] => ids === 'all' ? lights.map((light) => light.id) : ids === 'guests' ? lights.filter((light) => light.guest).map((light) => light.id) : ids.filter((id) => knownLightIds.has(id));
+    for (const action of actions) {
+      const event = action.event;
+      const type = event.type ?? 'cue';
+      const elapsedMs = Math.max(0, targetMs - action.atMs);
+      if (type === 'cue' && event.cueId) {
+        const scene = sceneById.get(event.cueId);
+        if (!scene) continue;
+        for (const id of targetIds(scene.ids)) patches.set(id, { ...(patches.get(id) ?? {}), ...scene.state, fadeMs: 0 });
+      } else if (type === 'snapshot' && event.state && event.ids) {
+        for (const id of targetIds(event.ids)) patches.set(id, { ...(patches.get(id) ?? {}), ...event.state, fadeMs: 0 });
+      } else if (type === 'blackout') {
+        const durationMs = Number(event.durationMs) || 0;
+        if (durationMs > 0) activeEffects.push({ key: `timecode:${event.id}`, atMs: action.atMs, patch: { on: false, fadeMs: 0 }, durationMs, elapsedMs, ids: 'all' });
+        else for (const light of lights) patches.set(light.id, { ...(patches.get(light.id) ?? {}), on: false, fadeMs: 0 });
+      } else if (type === 'flash') {
+        activeEffects.push({ key: `timecode:${event.id}`, atMs: action.atMs, patch: { on: true, brightness: 100, color: '#FFFFFF', pattern: 'solid', fadeMs: 0 }, durationMs: Number(event.durationMs) || 1_000, elapsedMs, ids: 'all' });
+      } else if (type === 'hit' && event.hitId) {
+        const hit = (program.hits ?? []).find((candidate) => candidate.id === event.hitId);
+        if (hit) activeEffects.push({ key: `timecode-hit:${event.id}`, atMs: action.atMs, patch: hit.state, durationMs: hit.durationMs, elapsedMs, ids: hit.ids });
+      } else if (type === 'chase' && event.chaseId) {
+        const chase = (program.chases ?? []).find((candidate) => candidate.id === event.chaseId);
+        if (!chase) continue;
+        const fixtureIds = await chaseFixtureIds(chase);
+        const baseBpm = chase.bpm ?? (program.bpm ?? 120);
+        const totalDurationMs = chase.steps.reduce((sum, step) => sum + (step.durationMs ?? 60_000 / baseBpm) / chase.rateMultiplier, 0) * fixtureIds.length * chase.repetitions;
+        if (chase.infinite || elapsedMs < totalDurationMs) activeChases.push({ chase, elapsedMs, atMs: action.atMs });
+      }
+    }
+    const updated = await updateLights([...patches.entries()].map(([id, patch]) => ({ id, patch })));
+    for (const chase of activeChases) await startChase(chase.chase, chase.elapsedMs);
+    for (const effect of activeEffects.sort((left, right) => left.atMs - right.atMs)) {
+      await applyTimecodeTransient(effect.key, effect.patch, effect.durationMs, effect.elapsedMs, effect.ids);
+    }
+    return updated.length ? await store.list() : [];
   }
 
   async function arrangeFixtureIds(ids: string[], direction: 'forward' | 'reverse' | 'front-to-back' | 'back-to-front' | 'diagonal-left' | 'diagonal-right' | 'center-out' | 'edges-in' | 'random' = 'forward'): Promise<string[]> {
@@ -696,7 +1174,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       media: ['jpeg', 'png', 'webp', 'gif', 'mp4', 'webm'],
       commandHistory: [...HISTORY_RETENTIONS],
       scalableCueEffects: true,
-      timecodeRates: ['23.976', '24', '25', '29.97df', '30'],
+      timecodeRates: ['23.976', '24', '25', '29.97df', '29.97ndf', '30'],
       timecodeInput: 'microphone LTC',
       brightness: { minimum: 0, maximum: 100, unit: 'rendered-percent' },
       fadeMs: { minimum: 0, maximum: 60_000 },
@@ -1002,14 +1480,547 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.put<{ Body: unknown }>('/api/v1/timecode/program', async (request) => {
     requireControllerAccess(request);
     const program = validateTimecodeProgram(request.body);
-    const availableCues = new Set((await scenes.list()).map((scene) => scene.id));
-    const missingCueIds = [...new Set(program.sequences.flatMap((sequence) => sequence.events.map((event) => event.cueId).filter((cueId) => !availableCues.has(cueId))))];
+    const cueList = await scenes.list();
+    const stackList = await scenes.listStacks();
+    const availableCues = new Set(cueList.map((scene) => scene.id));
+    const availableStacks = new Set(stackList.map((stack) => stack.id));
+    const availableChases = new Set((program.chases ?? []).map((chase) => chase.id));
+    const availableHits = new Set((program.hits ?? []).map((hit) => hit.id));
+    const events = [...program.sequences, ...(program.templates ?? [])].flatMap((sequence) => sequence.events);
+    const stackTimelineEvents = stackList.flatMap((stack) => stack.timelineEvents ?? []);
+    const missingCueIds = [...new Set(events.filter((event) => event.type === undefined || event.type === 'cue').map((event) => event.cueId).filter((cueId): cueId is string => typeof cueId === 'string' && !availableCues.has(cueId)))];
     if (missingCueIds.length) {
       throw new ApiError(404, 'timecode_cue_not_found', 'The timecode program refers to cues that no longer exist.', { cueIds: missingCueIds });
     }
+    const missingStackIds = [...new Set([
+      ...program.sequences.flatMap((sequence) => sequence.stackIds ?? []),
+      ...(program.templates ?? []).flatMap((sequence) => sequence.stackIds ?? []),
+      ...events.filter((event) => event.type === 'stack').map((event) => event.stackId!).filter((stackId) => !availableStacks.has(stackId)),
+      ...(program.hits ?? []).flatMap((hit) => hit.stackId ? [hit.stackId] : []),
+    ].filter((stackId) => !availableStacks.has(stackId)))];
+    if (missingStackIds.length) throw new ApiError(404, 'timecode_stack_not_found', 'The timecode program refers to cue stacks that no longer exist.', { stackIds: missingStackIds });
+    const missingChaseIds = [...new Set([...events, ...stackTimelineEvents].filter((event) => event.type === 'chase').map((event) => event.chaseId!).filter((id) => !availableChases.has(id)))];
+    if (missingChaseIds.length) throw new ApiError(404, 'timecode_chase_not_found', 'The timecode program refers to chases that no longer exist.', { chaseIds: missingChaseIds });
+    const missingHitIds = [...new Set([...events, ...stackTimelineEvents].filter((event) => event.type === 'hit').map((event) => event.hitId!).filter((id) => !availableHits.has(id)))];
+    if (missingHitIds.length) throw new ApiError(404, 'timecode_hit_not_found', 'The timecode program refers to one-shot effects that no longer exist.', { hitIds: missingHitIds });
     const saved = await timecode.replace(program);
     await recordHistory({ action: 'Timecode edit', summary: 'Updated timecode timelines', fixtureIds: [] });
     return { program: saved };
+  });
+
+  app.get('/api/v1/chases', async (request) => {
+    requireControllerAccess(request);
+    return { chases: timecode.get().chases ?? [] };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/chases', async (request, reply) => {
+    requireControllerAccess(request);
+    const current = timecode.get();
+    const next = validateTimecodeProgram({ ...current, chases: [...(current.chases ?? []), request.body] });
+    const chase = next.chases!.at(-1)!;
+    if (current.chases?.some((item) => item.id === chase.id)) throw new ApiError(409, 'chase_already_exists', 'A chase with this ID already exists.');
+    await timecode.replace(next);
+    await recordHistory({ action: 'Chase create', summary: 'Created chase ' + chase.name, fixtureIds: chase.fixtureIds === 'all' ? [] : chase.fixtureIds });
+    return reply.status(201).send({ chase });
+  });
+
+  app.patch<{ Params: { chaseId: string }; Body: unknown }>('/api/v1/chases/:chaseId', async (request) => {
+    requireControllerAccess(request);
+    const chaseId = request.params.chaseId;
+    const current = timecode.get();
+    const existing = (current.chases ?? []).find((chase) => chase.id === chaseId);
+    if (!existing) throw new ApiError(404, 'chase_not_found', 'The chase was not found.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['name', 'fixtureIds', 'fixtureGroupId', 'fixtureOrder', 'steps', 'direction', 'bpm', 'rateMultiplier', 'repetitions', 'infinite', 'width', 'phase']);
+    await stopChase(chaseId, true);
+    const updated = validateTimecodeProgram({ ...current, chases: current.chases!.map((chase) => chase.id === chaseId ? { ...chase, ...body, updatedAt: new Date().toISOString() } : chase) });
+    await timecode.replace(updated);
+    return { chase: updated.chases!.find((chase) => chase.id === chaseId) };
+  });
+
+  app.delete<{ Params: { chaseId: string } }>('/api/v1/chases/:chaseId', async (request, reply) => {
+    requireControllerAccess(request);
+    const chaseId = request.params.chaseId;
+    const chase = (timecode.get().chases ?? []).find((item) => item.id === chaseId);
+    if (!chase) throw new ApiError(404, 'chase_not_found', 'The chase was not found.');
+    await stopChase(chaseId, true);
+    await timecode.removeChase(chaseId);
+    await scenes.pruneStackTimelineEvents((event) => event.type !== 'chase' || event.chaseId !== chaseId);
+    await recordHistory({ action: 'Chase delete', summary: 'Deleted chase ' + chase.name, fixtureIds: chase.fixtureIds === 'all' ? [] : chase.fixtureIds });
+    return reply.status(204).send();
+  });
+
+  app.post<{ Params: { chaseId: string }; Body: unknown }>('/api/v1/chases/:chaseId/control', async (request) => {
+    requireControllerAccess(request);
+    const chaseId = request.params.chaseId;
+    const chase = (timecode.get().chases ?? []).find((item) => item.id === chaseId);
+    if (!chase) throw new ApiError(404, 'chase_not_found', 'The chase was not found.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['action']);
+    const action = body.action;
+    if (!['go', 'pause', 'stop', 'reverse', 'next', 'previous', 'speed-up', 'slow-down', 'tap', 'flash', 'release'].includes(action as string)) throw new ApiError(400, 'invalid_chase_action', 'Choose a supported chase playback action.');
+    if (action === 'stop' || action === 'release') await stopChase(chaseId, true);
+    else if (action === 'pause') {
+      const playback = chasePlayback.get(chaseId);
+      if (playback) {
+        if (playback.timer) clearTimeout(playback.timer);
+        playback.timer = null;
+        playback.paused = true;
+      }
+    } else {
+      await startChase(chase);
+      const playback = chasePlayback.get(chaseId)!;
+      if (action === 'reverse') playback.direction = playback.direction === 1 ? -1 : 1;
+      if (action === 'speed-up') playback.bpm = Math.min(300, playback.bpm * 1.1);
+      if (action === 'slow-down') playback.bpm = Math.max(20, playback.bpm / 1.1);
+      if (action === 'tap') {
+        const now = Date.now();
+        const previous = chaseTapTimes.get(chaseId);
+        if (previous && now - previous >= 200 && now - previous <= 3_000) playback.bpm = Math.max(20, Math.min(300, 60_000 / (now - previous)));
+        chaseTapTimes.set(chaseId, now);
+      }
+      if (action === 'previous') playback.stepIndex = (playback.stepIndex - 2 + chase.steps.length) % chase.steps.length;
+      if (action === 'flash') {
+        const active = playback.activeFixtureIds;
+        await updateLights(active.map((id) => ({ id, patch: { on: true, brightness: 100, color: '#FFFFFF', fadeMs: 0 } })));
+      }
+      if (action === 'next' || action === 'previous' || action === 'reverse' || action === 'speed-up' || action === 'slow-down' || action === 'tap') {
+        if (playback.timer) clearTimeout(playback.timer);
+        playback.timer = null;
+        if (action === 'reverse' || action === 'speed-up' || action === 'slow-down' || action === 'tap') await applyChaseStep(chaseId);
+        else await applyChaseStep(chaseId);
+      }
+    }
+    return { playback: chasePlayback.has(chaseId) ? (chasePlayback.get(chaseId)!.paused ? 'paused' : 'playing') : 'stopped' };
+  });
+
+  app.get('/api/v1/hits', async (request) => {
+    requireControllerAccess(request);
+    return { hits: timecode.get().hits ?? [] };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/hits', async (request, reply) => {
+    requireControllerAccess(request);
+    const current = timecode.get();
+    const next = validateTimecodeProgram({ ...current, hits: [...(current.hits ?? []), request.body] });
+    const hit = next.hits!.at(-1)!;
+    if (current.hits?.some((item) => item.id === hit.id)) throw new ApiError(409, 'hit_already_exists', 'A hit with this ID already exists.');
+    await timecode.replace(next);
+    await recordHistory({ action: 'Hit create', summary: 'Created hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    return reply.status(201).send({ hit });
+  });
+
+  app.patch<{ Params: { hitId: string }; Body: unknown }>('/api/v1/hits/:hitId', async (request) => {
+    requireControllerAccess(request);
+    const hitId = request.params.hitId;
+    const current = timecode.get();
+    const existing = (current.hits ?? []).find((hit) => hit.id === hitId);
+    if (!existing) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['name', 'stackId', 'sourceCueId', 'ids', 'state', 'durationMs', 'retriggerPolicy', 'shortcut', 'notes']);
+    const next = validateTimecodeProgram({ ...current, hits: current.hits!.map((hit) => hit.id === hitId ? { ...hit, ...body, updatedAt: new Date().toISOString() } : hit) });
+    await timecode.replace(next);
+    return { hit: next.hits!.find((hit) => hit.id === hitId) };
+  });
+
+  app.delete<{ Params: { hitId: string } }>('/api/v1/hits/:hitId', async (request, reply) => {
+    requireControllerAccess(request);
+    const hitId = request.params.hitId;
+    const hit = (timecode.get().hits ?? []).find((item) => item.id === hitId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    const run = hitPlayback.get(hitId);
+    if (run?.timer) clearTimeout(run.timer);
+    hitPlayback.delete(hitId);
+    await timecode.removeHit(hitId);
+    await scenes.pruneStackTimelineEvents((event) => event.type !== 'hit' || event.hitId !== hitId);
+    await recordHistory({ action: 'Hit delete', summary: 'Deleted hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    return reply.status(204).send();
+  });
+
+  app.post<{ Params: { hitId: string } }>('/api/v1/hits/:hitId/trigger', async (request) => {
+    requireControllerAccess(request);
+    const hit = (timecode.get().hits ?? []).find((item) => item.id === request.params.hitId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    const result = await triggerHit(hit);
+    await recordHistory({ action: 'Hit trigger', summary: 'Triggered hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    return result;
+  });
+
+  app.get('/api/v1/macros', async (request) => {
+    requireControllerAccess(request);
+    return { macros: timecode.get().macros ?? [] };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/macros', async (request, reply) => {
+    requireControllerAccess(request);
+    const current = timecode.get();
+    const next = validateTimecodeProgram({ ...current, macros: [...(current.macros ?? []), request.body] });
+    const macro = next.macros!.at(-1)!;
+    if (current.macros?.some((item) => item.id === macro.id)) throw new ApiError(409, 'macro_already_exists', 'A lighting macro with this ID already exists.');
+    await timecode.replace(next);
+    await recordHistory({ action: 'Macro create', summary: 'Created macro ' + macro.name, fixtureIds: macro.ids === 'all' || macro.ids === 'guests' ? [] : macro.ids });
+    return reply.status(201).send({ macro });
+  });
+
+  app.patch<{ Params: { macroId: string }; Body: unknown }>('/api/v1/macros/:macroId', async (request) => {
+    requireControllerAccess(request);
+    const macroId = request.params.macroId;
+    const current = timecode.get();
+    const existing = (current.macros ?? []).find((macro) => macro.id === macroId);
+    if (!existing) throw new ApiError(404, 'macro_not_found', 'The lighting macro was not found.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['name', 'ids', 'state', 'shortcut', 'notes']);
+    const next = validateTimecodeProgram({ ...current, macros: current.macros!.map((macro) => macro.id === macroId ? { ...macro, ...body, updatedAt: new Date().toISOString() } : macro) });
+    await timecode.replace(next);
+    return { macro: next.macros!.find((macro) => macro.id === macroId) };
+  });
+
+  app.delete<{ Params: { macroId: string } }>('/api/v1/macros/:macroId', async (request, reply) => {
+    requireControllerAccess(request);
+    const macroId = request.params.macroId;
+    const current = timecode.get();
+    const macro = (current.macros ?? []).find((item) => item.id === macroId);
+    if (!macro) throw new ApiError(404, 'macro_not_found', 'The lighting macro was not found.');
+    await timecode.replace({ ...current, macros: (current.macros ?? []).filter((item) => item.id !== macroId) });
+    await recordHistory({ action: 'Macro delete', summary: 'Deleted macro ' + macro.name, fixtureIds: macro.ids === 'all' || macro.ids === 'guests' ? [] : macro.ids });
+    return reply.status(204).send();
+  });
+
+  app.post<{ Params: { macroId: string } }>('/api/v1/macros/:macroId/trigger', async (request) => {
+    requireControllerAccess(request);
+    const macro = (timecode.get().macros ?? []).find((item) => item.id === request.params.macroId);
+    if (!macro) throw new ApiError(404, 'macro_not_found', 'The lighting macro was not found.');
+    const lights = await store.list();
+    const targets = macro.ids === 'all' ? lights : macro.ids === 'guests' ? lights.filter((light) => light.guest) : lights.filter((light) => macro.ids.includes(light.id));
+    if (!targets.length) throw new ApiError(409, 'macro_empty', 'The macro has no connected fixtures to control.');
+    const updated = await updateLights(targets.map((light) => ({ id: light.id, patch: macro.state })));
+    await recordHistory({ action: 'Macro trigger', summary: 'Triggered macro ' + macro.name, fixtureIds: targets.map((light) => light.id) });
+    return { macro, lights: updated, count: updated.length };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/timecode/events/trigger', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The timecode event');
+    rejectKeys(body, ['type', 'eventId', 'cueId', 'stackId', 'chaseId', 'hitId', 'ids', 'state', 'durationMs', 'label']);
+    const type = body.type;
+    if (type === 'cue') {
+      const scene = await scenes.get(validateSceneId(body.cueId));
+      if (!scene) throw new ApiError(404, 'cue_not_found', 'The timecode event cue was not found.');
+      const lights = await executeCue(scene, 'timecode');
+      return { type, scene, lights };
+    }
+    if (type === 'stack') {
+      const stackId = validateCueStackId(body.stackId);
+      const stack = (await scenes.listStacks()).find((candidate) => candidate.id === stackId);
+      if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The timecode event cue stack was not found.');
+      const firstCueId = stack.timelineEvents?.find((event) => event.cueId)?.cueId ?? stack.cueOrder[0];
+      const scene = firstCueId ? await scenes.get(firstCueId) : undefined;
+      if (!scene) throw new ApiError(409, 'cue_stack_empty', 'The cue stack has no cues to trigger.');
+      return { type, scene, lights: await executeCue(scene, 'timecode') };
+    }
+    if (type === 'chase') {
+      const chase = (timecode.get().chases ?? []).find((item) => item.id === body.chaseId);
+      if (!chase) throw new ApiError(404, 'chase_not_found', 'The timecode event chase was not found.');
+      await startChase(chase);
+      return { type, playback: 'playing' };
+    }
+    if (type === 'hit') {
+      const hit = (timecode.get().hits ?? []).find((item) => item.id === body.hitId);
+      if (!hit) throw new ApiError(404, 'hit_not_found', 'The timecode event hit was not found.');
+      return { type, ...(await triggerHit(hit)) };
+    }
+    if (type === 'snapshot') {
+      const snapshot = validateBatchLightPatch({ ids: body.ids, state: body.state });
+      const lights = await store.list();
+      const targets = snapshot.ids === 'all' ? lights : lights.filter((light) => snapshot.ids.includes(light.id));
+      const updated = await updateLights(targets.map((light) => ({ id: light.id, patch: snapshot.state })));
+      return { type, lights: updated, count: updated.length };
+    }
+    if (type === 'blackout' || type === 'flash') {
+      const eventId = typeof body.eventId === 'string' ? body.eventId.slice(0, 96) : randomUUID();
+      const durationMs = body.durationMs === undefined ? (type === 'flash' ? 1_000 : 0) : Number(body.durationMs);
+      if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 86_400_000) throw new ApiError(400, 'invalid_timecode_event', 'durationMs must be a non-negative duration within one day.');
+      const state: LightPatch = type === 'blackout'
+        ? { on: false, fadeMs: 0 }
+        : { on: true, brightness: 100, color: '#FFFFFF', pattern: 'solid', fadeMs: 0 };
+      if (durationMs > 0) await applyTimecodeTransient(`timecode:${eventId}`, state, durationMs);
+      else await updateLights((await store.list()).map((light) => ({ id: light.id, patch: state })));
+      return { type, active: true, durationMs };
+    }
+    throw new ApiError(400, 'invalid_timecode_event', 'Choose a cue, stack, chase, hit, blackout, flash, or output snapshot event.');
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/timecode/reconstruct', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The timecode reconstruction request');
+    rejectKeys(body, ['frame', 'sequenceId', 'localFrame']);
+    const frame = Number(body.frame);
+    if (!Number.isFinite(frame) || frame < 0) throw new ApiError(400, 'invalid_timecode_position', 'frame must be a non-negative SMPTE frame position.');
+    const sequenceId = body.sequenceId === undefined ? undefined : String(body.sequenceId);
+    const localFrame = body.localFrame === undefined ? undefined : Number(body.localFrame);
+    if (localFrame !== undefined && (!Number.isFinite(localFrame) || localFrame < 0)) throw new ApiError(400, 'invalid_timecode_position', 'localFrame must be a non-negative position within the selected show.');
+    const lights = await reconstructTimecodeState(frame, sequenceId, localFrame);
+    return { frame, sequenceId, lights };
+  });
+
+  app.get('/api/v1/editor/snapshot', async (request) => {
+    requireControllerAccess(request);
+    return { scenes: await scenes.list(), stacks: await scenes.listStacks(), timecode: timecode.get() };
+  });
+
+  app.put<{ Body: unknown }>('/api/v1/editor/snapshot', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The editor snapshot');
+    rejectKeys(body, ['scenes', 'stacks', 'timecode']);
+    if (!Array.isArray(body.scenes) || !Array.isArray(body.stacks) || !body.timecode) throw new ApiError(400, 'invalid_editor_snapshot', 'The editor snapshot needs scenes, stacks, and timecode data.');
+    const imported = validateShowfile({
+      format: SHOWFILE_FORMAT,
+      version: 1,
+      fixtures: [],
+      dmxProfiles: [],
+      cues: body.scenes.map((scene) => {
+        const cue = asRecord(scene, 'editor snapshot cue');
+        return {
+          id: cue.id, name: cue.name, label: cue.label, notes: cue.notes, stackId: cue.stackId, ids: cue.ids, state: cue.state,
+          attributeTimings: cue.attributeTimings, delayMs: cue.delayMs, fadeOutMs: cue.fadeOutMs, followCueId: cue.followCueId, followDelayMs: cue.followDelayMs,
+          scaleEffect: cue.scaleEffect, effectDirection: cue.effectDirection,
+        };
+      }),
+      cueStacks: body.stacks,
+      timecode: body.timecode,
+      settings: { seatSections: ['Left', 'Center', 'Right'], virtualSubsectionsEnabled: false, virtualSubsectionsCount: 3, fixtureSortMode: 'id', fixtureOrder: [] },
+    });
+    const previousScenes = await scenes.list();
+    const previousStacks = await scenes.listStacks();
+    const previousTimecode = timecode.get();
+    try {
+      await scenes.replaceAll(imported.scenes, imported.stacks);
+      await timecode.replace(imported.timecode);
+    } catch (error) {
+      await scenes.replaceAll(previousScenes, previousStacks).catch(() => undefined);
+      await timecode.replace(previousTimecode).catch(() => undefined);
+      throw error;
+    }
+    activeScalableCueId = null;
+    await scenes.setActiveScalableCue(undefined);
+    return { scenes: imported.scenes, stacks: imported.stacks, timecode: imported.timecode };
+  });
+
+  app.get<{ Params: { showId: string } }>('/api/v1/shows/:showId/export', async (request, reply) => {
+    requireControllerAccess(request);
+    const program = timecode.get();
+    const sequence = program.sequences.find((show) => show.id === request.params.showId);
+    if (!sequence) throw new ApiError(404, 'show_not_found', 'The requested show timeline was not found.');
+    const allScenes = await scenes.list();
+    const allStacks = await scenes.listStacks();
+    const sceneById = new Map(allScenes.map((scene) => [scene.id, scene]));
+    const stackById = new Map(allStacks.map((stack) => [stack.id, stack]));
+    const cueIds = new Set(sequence.events.filter((event) => event.type === undefined || event.type === 'cue').map((event) => event.cueId).filter((id): id is string => Boolean(id)));
+    const stackIds = new Set([...(sequence.stackIds ?? []), ...sequence.events.filter((event) => event.type === 'stack').map((event) => event.stackId!).filter(Boolean)]);
+    for (const cueId of cueIds) {
+      const cue = sceneById.get(cueId);
+      if (cue) stackIds.add(cue.stackId);
+    }
+    const chaseIds = new Set(sequence.events.filter((event) => event.type === 'chase').map((event) => event.chaseId!).filter(Boolean));
+    const hitIds = new Set(sequence.events.filter((event) => event.type === 'hit').map((event) => event.hitId!).filter(Boolean));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const stackId of [...stackIds]) {
+        const stack = stackById.get(stackId);
+        if (!stack) continue;
+        for (const cueId of stack.cueOrder) if (!cueIds.has(cueId)) { cueIds.add(cueId); changed = true; }
+        for (const event of stack.timelineEvents ?? []) {
+          if ((event.type === undefined || event.type === 'cue') && event.cueId && !cueIds.has(event.cueId)) { cueIds.add(event.cueId); changed = true; }
+          if (event.type === 'stack' && event.stackId && !stackIds.has(event.stackId)) { stackIds.add(event.stackId); changed = true; }
+          if (event.type === 'chase' && event.chaseId && !chaseIds.has(event.chaseId)) { chaseIds.add(event.chaseId); changed = true; }
+          if (event.type === 'hit' && event.hitId && !hitIds.has(event.hitId)) { hitIds.add(event.hitId); changed = true; }
+        }
+        if (stack.followStackId && !stackIds.has(stack.followStackId)) { stackIds.add(stack.followStackId); changed = true; }
+      }
+      for (const cueId of [...cueIds]) {
+        const cue = sceneById.get(cueId);
+        if (cue?.followCueId && !cueIds.has(cue.followCueId)) { cueIds.add(cue.followCueId); changed = true; }
+        if (cue && !stackIds.has(cue.stackId)) { stackIds.add(cue.stackId); changed = true; }
+      }
+    }
+    const referencedStacks = allStacks.filter((stack) => stackIds.has(stack.id));
+    const stackEvents = referencedStacks.flatMap((stack) => stack.timelineEvents ?? []);
+    for (const event of stackEvents) {
+      if (event.type === 'chase' && event.chaseId) chaseIds.add(event.chaseId);
+      if (event.type === 'hit' && event.hitId) hitIds.add(event.hitId);
+    }
+    const macroNames = new Set([...sequence.events, ...stackEvents]
+      .filter((event) => event.type === 'snapshot' && event.label?.startsWith('Macro · '))
+      .map((event) => event.label!.slice('Macro · '.length)));
+    const showPackage = {
+      format: 'webglow.show',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      cues: allScenes.filter((cue) => cueIds.has(cue.id)).map(({ id, name, label, notes, stackId, ids, state, attributeTimings, delayMs, fadeOutMs, followCueId, followDelayMs, scaleEffect, effectDirection }) => ({
+        id, name, stackId, ids, state,
+        ...(label === undefined ? {} : { label }), ...(notes === undefined ? {} : { notes }),
+        ...(attributeTimings === undefined ? {} : { attributeTimings }), ...(delayMs === undefined ? {} : { delayMs }),
+        ...(fadeOutMs === undefined ? {} : { fadeOutMs }), ...(followCueId === undefined ? {} : { followCueId }),
+        ...(followDelayMs === undefined ? {} : { followDelayMs }), ...(scaleEffect === undefined ? {} : { scaleEffect }),
+        ...(effectDirection === undefined ? {} : { effectDirection }),
+      })),
+      cueStacks: referencedStacks.map(({ id, name, cueOrder, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
+        id, name, cueOrder: cueOrder.filter((cueId) => cueIds.has(cueId)),
+        ...(timelineEvents === undefined ? {} : { timelineEvents }), ...(timelineDurationMs === undefined ? {} : { timelineDurationMs }),
+        ...(loop === undefined ? {} : { loop }), ...(loopCount === undefined ? {} : { loopCount }), ...(followStackId === undefined ? {} : { followStackId }),
+      })),
+      timecode: {
+        ...program,
+        sequences: [sequence],
+        segments: program.segments.filter((segment) => segment.sequenceId === sequence.id),
+        markers: [],
+        templates: [],
+        chases: (program.chases ?? []).filter((chase) => chaseIds.has(chase.id)),
+        hits: (program.hits ?? []).filter((hit) => hitIds.has(hit.id) || Boolean(hit.sourceCueId && cueIds.has(hit.sourceCueId))),
+        macros: (program.macros ?? []).filter((macro) => macroNames.has(macro.name)),
+      },
+    };
+    return reply.type('application/json').header('Content-Disposition', `attachment; filename="webglow-${sequence.name.toLocaleLowerCase().replace(/[^a-z0-9]+/g, '-') || 'show'}.wgshow"`).send(showPackage);
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/shows/import', async (request) => {
+    requireControllerAccess(request);
+    const imported = validateShowPackage(request.body);
+    const importedShow = imported.timecode.sequences[0];
+    const previousTimecode = timecode.get();
+    const addedCueIds: string[] = [];
+    const addedStackIds: string[] = [];
+    const cueMap = new Map<string, string>();
+    const stackMap = new Map<string, string>();
+    const chaseMap = new Map((imported.timecode.chases ?? []).map((chase) => [chase.id, 'chase-' + randomUUID().slice(0, 8)]));
+    const hitMap = new Map((imported.timecode.hits ?? []).map((hit) => [hit.id, 'hit-' + randomUUID().slice(0, 8)]));
+    const macroMap = new Map((imported.timecode.macros ?? []).map((macro) => [macro.id, 'macro-' + randomUUID().slice(0, 8)]));
+    const availableCueIds = new Set((await scenes.list()).map((scene) => scene.id));
+    const usedStackNames = new Set((await scenes.listStacks()).map((stack) => stack.name.toLocaleLowerCase()));
+    let nextCueNumber = 1;
+    const uniqueStackName = (name: string) => {
+      let candidate = name;
+      let suffix = 2;
+      while (usedStackNames.has(candidate.toLocaleLowerCase())) candidate = `${name} (${suffix++})`;
+      usedStackNames.add(candidate.toLocaleLowerCase());
+      return candidate;
+    };
+    try {
+      for (const stack of imported.stacks) {
+        const created = await scenes.createStack(uniqueStackName(stack.id === 'main' ? `${importedShow.name} · ${stack.name}` : stack.name));
+        addedStackIds.push(created.id);
+        stackMap.set(stack.id, created.id);
+      }
+      for (const cue of imported.scenes) {
+        while (availableCueIds.has(String(nextCueNumber)) && nextCueNumber <= 999) nextCueNumber += 1;
+        if (nextCueNumber > 999) throw new ApiError(409, 'cue_numbers_full', 'No free cue numbers remain for the imported show.');
+        const id = String(nextCueNumber++);
+        availableCueIds.add(id);
+        cueMap.set(cue.id, id);
+      }
+      for (const cue of imported.scenes) {
+        const id = cueMap.get(cue.id)!;
+        const stackId = stackMap.get(cue.stackId);
+        if (!stackId) throw new ApiError(400, 'invalid_show', `Cue ${cue.id} references a stack missing from the package.`);
+        await scenes.create({
+          id,
+          name: cue.name,
+          ...(cue.label === undefined ? {} : { label: cue.label }),
+          ...(cue.notes === undefined ? {} : { notes: cue.notes }),
+          stackId,
+          ids: cue.ids,
+          state: cue.state,
+          ...(cue.attributeTimings === undefined ? {} : { attributeTimings: cue.attributeTimings }),
+          ...(cue.delayMs === undefined ? {} : { delayMs: cue.delayMs }),
+          ...(cue.fadeOutMs === undefined ? {} : { fadeOutMs: cue.fadeOutMs }),
+          ...(cue.followCueId === undefined ? {} : { followCueId: cueMap.get(cue.followCueId) ?? cue.followCueId }),
+          ...(cue.followDelayMs === undefined ? {} : { followDelayMs: cue.followDelayMs }),
+          ...(cue.scaleEffect === undefined ? {} : { scaleEffect: cue.scaleEffect }),
+          ...(cue.effectDirection === undefined ? {} : { effectDirection: cue.effectDirection }),
+        });
+        addedCueIds.push(id);
+      }
+      for (const stack of imported.stacks) {
+        const mappedStackId = stackMap.get(stack.id)!;
+        const cueOrder = stack.cueOrder.map((cueId) => cueMap.get(cueId)).filter((cueId): cueId is string => Boolean(cueId));
+        await scenes.reorderCues(mappedStackId, cueOrder);
+        await scenes.updateStack(mappedStackId, {
+          ...(stack.timelineEvents ? { timelineEvents: stack.timelineEvents.map((event) => ({
+            ...event,
+            ...(event.cueId ? { cueId: cueMap.get(event.cueId) ?? event.cueId } : {}),
+            ...(event.stackId ? { stackId: stackMap.get(event.stackId) ?? event.stackId } : {}),
+            ...(event.chaseId ? { chaseId: chaseMap.get(event.chaseId) ?? event.chaseId } : {}),
+            ...(event.hitId ? { hitId: hitMap.get(event.hitId) ?? event.hitId } : {}),
+          })) } : {}),
+          ...(stack.timelineDurationMs === undefined ? {} : { timelineDurationMs: stack.timelineDurationMs }),
+          ...(stack.loop === undefined ? {} : { loop: stack.loop }),
+          ...(stack.loopCount === undefined ? {} : { loopCount: stack.loopCount }),
+          ...(stack.followStackId ? { followStackId: stackMap.get(stack.followStackId) ?? stack.followStackId } : {}),
+        });
+      }
+      const oldRate = getRateInfo(imported.timecode.frameRate).actual;
+      const newRate = getRateInfo(previousTimecode.frameRate).actual;
+      const convertPosition = (frame: number, timeMs?: number) => {
+        const milliseconds = timeMs ?? frame * 1_000 / oldRate;
+        return { frame: milliseconds * newRate / 1_000, timeMs: milliseconds };
+      };
+      const remapEvent = (event: (typeof importedShow.events)[number]) => ({
+        ...event,
+        ...convertPosition(event.frame, event.timeMs),
+        id: randomUUID(),
+        ...(event.cueId ? { cueId: cueMap.get(event.cueId) ?? event.cueId } : {}),
+        ...(event.stackId ? { stackId: stackMap.get(event.stackId) ?? event.stackId } : {}),
+        ...(event.chaseId ? { chaseId: chaseMap.get(event.chaseId) ?? event.chaseId } : {}),
+        ...(event.hitId ? { hitId: hitMap.get(event.hitId) ?? event.hitId } : {}),
+      });
+      const showId = randomUUID();
+      const sequence = {
+        ...importedShow,
+        id: showId,
+        stackIds: (importedShow.stackIds ?? []).map((id) => stackMap.get(id) ?? id),
+        ...(importedShow.markers ? { markers: importedShow.markers.map((marker) => ({ ...marker, id: randomUUID(), ...convertPosition(marker.frame, marker.timeMs) })) } : {}),
+        events: importedShow.events.map(remapEvent),
+      };
+      const segments = imported.timecode.segments.map((segment) => ({
+        ...segment,
+        id: randomUUID(),
+        sequenceId: showId,
+        startFrame: convertPosition(segment.startFrame, segment.startMs).frame,
+        startMs: convertPosition(segment.startFrame, segment.startMs).timeMs,
+        ...(segment.endFrame === undefined ? {} : { endFrame: convertPosition(segment.endFrame, segment.endMs).frame }),
+        ...(segment.endMs === undefined ? {} : { endMs: segment.endMs }),
+      }));
+      const chases = [...(previousTimecode.chases ?? []), ...(imported.timecode.chases ?? []).map((chase) => ({ ...chase, id: chaseMap.get(chase.id)!, updatedAt: new Date().toISOString() }))];
+      const hits = [...(previousTimecode.hits ?? []), ...(imported.timecode.hits ?? []).map((hit) => ({
+        ...hit,
+        id: hitMap.get(hit.id)!,
+        ...(hit.stackId ? { stackId: stackMap.get(hit.stackId) ?? hit.stackId } : {}),
+        ...(hit.sourceCueId ? { sourceCueId: cueMap.get(hit.sourceCueId) ?? hit.sourceCueId } : {}),
+        updatedAt: new Date().toISOString(),
+      }))];
+      const macros = [...(previousTimecode.macros ?? []), ...(imported.timecode.macros ?? []).map((macro) => ({
+        ...macro,
+        id: macroMap.get(macro.id)!,
+        updatedAt: new Date().toISOString(),
+      }))];
+      const program = validateTimecodeProgram({
+        ...previousTimecode,
+        sequences: [...previousTimecode.sequences, sequence],
+        segments: [...previousTimecode.segments, ...segments],
+        chases,
+        hits,
+        macros,
+      });
+      await timecode.replace(program);
+      await recordHistory({ action: 'Show import', summary: 'Imported show ' + importedShow.name, fixtureIds: [] });
+      return { showId, name: importedShow.name, cues: addedCueIds.length, cueStacks: addedStackIds.length, placements: segments.length };
+    } catch (error) {
+      for (const id of addedCueIds) await scenes.remove(id).catch(() => undefined);
+      for (const id of addedStackIds) await scenes.removeStack(id).catch(() => undefined);
+      await timecode.replace(previousTimecode).catch(() => undefined);
+      throw error;
+    }
   });
 
   app.get('/api/v1/showfile', async (request, reply) => {
@@ -1045,12 +2056,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         },
       })),
       dmxProfiles: dmxProfiles.listCustom(),
-      cues: cueScenes.map(({ id, name, stackId, ids, state, scaleEffect, effectDirection }) => ({
+      cues: cueScenes.map(({ id, name, label, notes, stackId, ids, state, attributeTimings, delayMs, fadeOutMs, followCueId, followDelayMs, scaleEffect, effectDirection }) => ({
         id, name, stackId, ids, state,
+        ...(label === undefined ? {} : { label }),
+        ...(notes === undefined ? {} : { notes }),
+        ...(attributeTimings === undefined ? {} : { attributeTimings }),
+        ...(delayMs === undefined ? {} : { delayMs }),
+        ...(fadeOutMs === undefined ? {} : { fadeOutMs }),
+        ...(followCueId === undefined ? {} : { followCueId }),
+        ...(followDelayMs === undefined ? {} : { followDelayMs }),
         ...(scaleEffect === undefined ? {} : { scaleEffect }),
         ...(effectDirection === undefined ? {} : { effectDirection }),
       })),
-      cueStacks: (await scenes.listStacks()).map(({ id, name, cueOrder }) => ({ id, name, cueOrder })),
+      cueStacks: (await scenes.listStacks()).map(({ id, name, cueOrder, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
+        id, name, cueOrder,
+        ...(timelineEvents === undefined ? {} : { timelineEvents }),
+        ...(timelineDurationMs === undefined ? {} : { timelineDurationMs }),
+        ...(loop === undefined ? {} : { loop }),
+        ...(loopCount === undefined ? {} : { loopCount }),
+        ...(followStackId === undefined ? {} : { followStackId }),
+      })),
       timecode: timecode.get(),
       settings: (({ seatSections, virtualSubsectionsEnabled, virtualSubsectionsCount, fixtureSortMode, fixtureOrder }) => ({
         seatSections,
@@ -1372,6 +2397,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!guest) return reply.status(204).send();
     await store.remove(guest.id);
     await scenes.removeFixture(guest.id);
+    await settings.removeFixtureFromGroups(guest.id);
     await applyActiveScalableCue().catch((error: unknown) => app.log.warn({ err: error }, 'Guest left, but the active scalable cue could not be refreshed.'));
     await recordHistory({ action: 'Guest leave', summary: (guest.guest?.displayName ?? guest.name) + ' left the audience lights', fixtureIds: [guest.id] });
     return reply.status(204).send();
@@ -1555,6 +2581,89 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { lights, count: lights.length };
   });
 
+  app.get('/api/v1/fixture-groups', async (request) => {
+    requireControllerAccess(request);
+    return { groups: settings.listFixtureGroups() };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/fixture-groups', async (request, reply) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['name', 'fixtureIds']);
+    const name = validateName(body.name);
+    if (!Array.isArray(body.fixtureIds) || body.fixtureIds.length < 1 || body.fixtureIds.length > 512 || !body.fixtureIds.every((id) => typeof id === 'string')) {
+      throw new ApiError(400, 'invalid_request', 'fixtureIds must contain 1–512 fixture IDs.', { field: 'fixtureIds' });
+    }
+    const fixtureIds = body.fixtureIds.map((id) => validateLightId(id as string));
+    if (new Set(fixtureIds).size !== fixtureIds.length) throw new ApiError(400, 'invalid_request', 'fixtureIds must not contain duplicates.', { field: 'fixtureIds' });
+    const knownIds = new Set((await store.list()).map((light) => light.id));
+    const missing = fixtureIds.filter((id) => !knownIds.has(id));
+    if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more group fixtures do not exist.', { ids: missing });
+    const group = await settings.createFixtureGroup(name, fixtureIds);
+    await recordHistory({ action: 'Fixture group create', summary: 'Created fixture group ' + group.name, fixtureIds });
+    return reply.status(201).send({ group });
+  });
+
+  app.patch<{ Params: { groupId: string }; Body: unknown }>('/api/v1/fixture-groups/:groupId', async (request) => {
+    requireControllerAccess(request);
+    const groupId = request.params.groupId;
+    if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['name', 'fixtureIds']);
+    if (!Object.keys(body).length) throw new ApiError(400, 'invalid_request', 'Provide a group name or fixtureIds to update.');
+    const input: { name?: string; fixtureIds?: string[] } = {};
+    if (body.name !== undefined) input.name = validateName(body.name);
+    if (body.fixtureIds !== undefined) {
+      if (!Array.isArray(body.fixtureIds) || body.fixtureIds.length > 512 || !body.fixtureIds.every((id) => typeof id === 'string')) {
+        throw new ApiError(400, 'invalid_request', 'fixtureIds must be a list of up to 512 fixture IDs.', { field: 'fixtureIds' });
+      }
+      input.fixtureIds = body.fixtureIds.map((id) => validateLightId(id as string));
+      if (new Set(input.fixtureIds).size !== input.fixtureIds.length) throw new ApiError(400, 'invalid_request', 'fixtureIds must not contain duplicates.', { field: 'fixtureIds' });
+      const knownIds = new Set((await store.list()).map((light) => light.id));
+      const missing = input.fixtureIds.filter((id) => !knownIds.has(id));
+      if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more group fixtures do not exist.', { ids: missing });
+    }
+    const group = await settings.updateFixtureGroup(groupId, input);
+    if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
+    await recordHistory({ action: 'Fixture group update', summary: 'Updated fixture group ' + group.name, fixtureIds: group.fixtureIds });
+    return { group };
+  });
+
+  app.delete<{ Params: { groupId: string } }>('/api/v1/fixture-groups/:groupId', async (request, reply) => {
+    requireControllerAccess(request);
+    const groupId = request.params.groupId;
+    if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
+    const group = await settings.removeFixtureGroup(groupId);
+    if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
+    await recordHistory({ action: 'Fixture group delete', summary: 'Deleted fixture group ' + group.name, fixtureIds: group.fixtureIds });
+    return reply.status(204).send();
+  });
+
+  app.post<{ Params: { groupId: string }; Body: unknown }>('/api/v1/fixture-groups/:groupId/go', async (request) => {
+    requireControllerAccess(request);
+    const groupId = request.params.groupId;
+    if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
+    const group = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
+    if (!group.fixtureIds.length) throw new ApiError(409, 'fixture_group_empty', 'This fixture group has no remaining fixtures.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['state', 'direction']);
+    const input = validateBatchLightPatch({ ids: group.fixtureIds, state: body.state, ...(body.direction === undefined ? {} : { direction: body.direction }) });
+    const targetIds = input.ids as string[];
+    const effectPattern = input.state.pattern !== undefined && input.state.pattern !== 'solid';
+    const orderedTargetIds = effectPattern ? await arrangeFixtureIds(targetIds, input.direction ?? 'forward') : targetIds;
+    const existing = await Promise.all(orderedTargetIds.map((id) => store.get(id)));
+    const missing = orderedTargetIds.filter((_, index) => !existing[index]);
+    if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more group fixtures do not exist.', { ids: missing });
+    const denominator = Math.max(1, orderedTargetIds.length);
+    const lights = await updateLights(orderedTargetIds.map((id, index) => ({
+      id,
+      patch: effectPattern ? { ...input.state, phaseOffset: index / denominator } : input.state,
+    })));
+    await recordHistory({ action: 'Fixture group GO', summary: 'Ran fixture group ' + group.name, fixtureIds: orderedTargetIds });
+    return { group, lights, count: lights.length };
+  });
+
   app.post<{ Body: unknown }>('/api/v1/lights/chase', async (request) => {
     requireControllerAccess(request);
     const input = validateChase(request.body);
@@ -1624,6 +2733,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const stack = await scenes.removeStack(validateCueStackId(request.params.stackId));
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+    await timecode.removeStack(stack.id);
+    await scenes.pruneStackTimelineEvents((event) => event.type !== 'stack' || event.stackId !== stack.id, stack.id);
     await recordHistory({ action: 'Cue stack delete', summary: 'Deleted cue stack ' + stack.name, fixtureIds: [] });
     return reply.status(204).send();
   });
@@ -1641,19 +2752,100 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { stack };
   });
 
+  app.put<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId/timeline', async (request) => {
+    requireControllerAccess(request);
+    const stackId = validateCueStackId(request.params.stackId);
+    const existing = (await scenes.listStacks()).find((stack) => stack.id === stackId);
+    if (!existing) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['events', 'durationMs', 'loop', 'loopCount', 'followStackId']);
+    if (!Object.keys(body).length) throw new ApiError(400, 'invalid_request', 'Provide stack timeline events or playback settings.');
+    const timeline = body.events === undefined ? existing.timelineEvents ?? [] : validateTimecodeProgram({
+      frameRate: timecode.get().frameRate,
+      sequences: [{ id: 'stack-timeline', name: existing.name, events: body.events }],
+      segments: [],
+    }).sequences[0].events;
+    const cueIds = new Set((await scenes.list()).map((cue) => cue.id));
+    const missing = timeline.filter((event) => (event.type === undefined || event.type === 'cue') && (!event.cueId || !cueIds.has(event.cueId))).map((event) => event.cueId).filter(Boolean);
+    if (missing.length) throw new ApiError(404, 'timecode_cue_not_found', 'The cue stack timeline refers to a cue that does not exist.', { cueIds: missing });
+    const input: { timelineEvents?: typeof timeline; timelineDurationMs?: number; loop?: boolean; loopCount?: number; followStackId?: string | null } = {};
+    if (body.events !== undefined) input.timelineEvents = timeline;
+    if (body.durationMs !== undefined) {
+      if (typeof body.durationMs !== 'number' || !Number.isFinite(body.durationMs) || body.durationMs < 0 || body.durationMs > 86_400_000) throw new ApiError(400, 'invalid_request', 'durationMs must be a number from 0 to one day.');
+      input.timelineDurationMs = body.durationMs;
+    }
+    if (body.loop !== undefined) {
+      if (typeof body.loop !== 'boolean') throw new ApiError(400, 'invalid_request', 'loop must be true or false.');
+      input.loop = body.loop;
+    }
+    if (body.loopCount !== undefined) {
+      if (!Number.isInteger(body.loopCount) || (body.loopCount as number) < 0 || (body.loopCount as number) > 1_000) throw new ApiError(400, 'invalid_request', 'loopCount must be a whole number from 0 to 1,000.');
+      input.loopCount = body.loopCount as number;
+    }
+    if (body.followStackId !== undefined) {
+      if (body.followStackId === null || body.followStackId === '') input.followStackId = null;
+      else {
+        const followStackId = validateCueStackId(body.followStackId);
+        if (followStackId !== stackId && !(await scenes.listStacks()).some((stack) => stack.id === followStackId)) throw new ApiError(404, 'cue_stack_not_found', 'The selected follow-on cue stack does not exist.');
+        input.followStackId = followStackId;
+      }
+    }
+    const currentProgram = timecode.get();
+    const existingStacks = await scenes.listStacks();
+    const candidateStackMap = new Map(existingStacks.map((stack) => [stack.id, stack.id === stackId ? {
+      ...stack,
+      ...(input.timelineEvents === undefined ? {} : { timelineEvents: input.timelineEvents }),
+      ...(input.followStackId === undefined ? {} : { followStackId: input.followStackId ?? undefined }),
+    } : stack]));
+    for (const event of timeline) {
+      if (event.type === 'stack' && !candidateStackMap.has(event.stackId!)) throw new ApiError(404, 'cue_stack_not_found', 'The cue-stack timeline refers to a cue stack that does not exist.', { stackId: event.stackId });
+      if (event.type === 'chase' && !(currentProgram.chases ?? []).some((chase) => chase.id === event.chaseId)) throw new ApiError(404, 'chase_not_found', 'The cue-stack timeline refers to a chase that does not exist.', { chaseId: event.chaseId });
+      if (event.type === 'hit' && !(currentProgram.hits ?? []).some((hit) => hit.id === event.hitId)) throw new ApiError(404, 'hit_not_found', 'The cue-stack timeline refers to a hit that does not exist.', { hitId: event.hitId });
+    }
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const visitStack = (currentId: string): void => {
+      if (visiting.has(currentId)) throw new ApiError(400, 'invalid_cue_stack_timeline', 'Cue-stack playback links cannot form a loop.', { stackId: currentId });
+      if (visited.has(currentId)) return;
+      const current = candidateStackMap.get(currentId);
+      if (!current) return;
+      visiting.add(currentId);
+      const linkedIds = [current.followStackId, ...(current.timelineEvents ?? []).filter((event) => event.type === 'stack').map((event) => event.stackId)].filter((id): id is string => Boolean(id));
+      for (const linkedId of linkedIds) visitStack(linkedId);
+      visiting.delete(currentId);
+      visited.add(currentId);
+    };
+    for (const id of candidateStackMap.keys()) visitStack(id);
+    const stack = await scenes.updateStack(stackId, input);
+    await recordHistory({ action: 'Cue stack timeline', summary: 'Updated the ' + existing.name + ' cue-stack timeline', fixtureIds: [] });
+    return { stack };
+  });
+
   app.post<{ Body: unknown }>('/api/v1/scenes', async (request, reply) => {
     requireControllerAccess(request);
-    const scene = await scenes.create(validateCreateScene(request.body));
-    await recordHistory({ action: 'Cue record', summary: 'Recorded Cue ' + scene.id + ' · ' + scene.name, fixtureIds: scene.ids === 'all' ? (await store.list()).map((light) => light.id) : scene.ids });
+    const input = validateCreateScene(request.body);
+    await ensureValidCueFollow(input.id, input.followCueId);
+    const scene = await scenes.create(input);
+    const currentLights = await store.list();
+    const targetIds = scene.ids === 'all' ? currentLights.map((light) => light.id) : scene.ids === 'guests' ? currentLights.filter((light) => light.guest).map((light) => light.id) : scene.ids;
+    await recordHistory({ action: 'Cue record', summary: 'Recorded Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
     return reply.status(201).send({ scene });
   });
 
   app.patch<{ Params: { sceneId: string }; Body: unknown }>('/api/v1/scenes/:sceneId', async (request) => {
     requireControllerAccess(request);
     const id = validateSceneId(request.params.sceneId);
-    const scene = await scenes.update(id, validateUpdateScene(request.body));
+    const input = validateUpdateScene(request.body);
+    const current = await scenes.get(id);
+    if (!current) throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
+    const followCueId = input.followCueId === null ? undefined : input.followCueId ?? current.followCueId;
+    if (followCueId && !await scenes.get(followCueId)) throw new ApiError(404, 'cue_follow_not_found', 'The selected follow-on cue does not exist.', { followCueId });
+    await ensureValidCueFollow(id, followCueId);
+    const scene = await scenes.update(id, input);
     if (!scene) throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
-    await recordHistory({ action: 'Cue update', summary: 'Updated Cue ' + scene.id + ' · ' + scene.name, fixtureIds: scene.ids === 'all' ? (await store.list()).map((light) => light.id) : scene.ids });
+    const currentLights = await store.list();
+    const targetIds = scene.ids === 'all' ? currentLights.map((light) => light.id) : scene.ids === 'guests' ? currentLights.filter((light) => light.guest).map((light) => light.id) : scene.ids;
+    await recordHistory({ action: 'Cue update', summary: 'Updated Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
     return { scene };
   });
 
@@ -1664,21 +2856,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!scene) {
       throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
     }
-    const targetIds = scene.ids === 'all' ? (await store.list()).map((light) => light.id) : scene.ids;
-    const orderedTargetIds = await arrangeFixtureIds(targetIds, scene.effectDirection ?? 'forward');
-    const existing = await Promise.all(orderedTargetIds.map((lightId) => store.get(lightId)));
-    const missing = orderedTargetIds.filter((_, index) => !existing[index]);
-    if (missing.length > 0) {
-      throw new ApiError(409, 'cue_targets_missing', 'This cue includes lights that no longer exist.', { ids: missing });
-    }
-    const hasEffect = scene.state.pattern !== 'solid';
-    const lights = await updateLights(orderedTargetIds.map((lightId, index) => ({
-      id: lightId,
-      patch: { ...scene.state, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) },
-    })));
-    activeScalableCueId = scene.ids === 'all' && scene.scaleEffect ? scene.id : null;
-    await scenes.setActiveScalableCue(activeScalableCueId ?? undefined);
-    await recordHistory({ action: 'Cue GO', summary: 'Ran Cue ' + scene.id + ' · ' + scene.name, fixtureIds: orderedTargetIds });
+    const lights = await executeCue(scene);
+    return { scene, lights, count: lights.length };
+  });
+
+  app.post<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/release', async (request) => {
+    requireControllerAccess(request);
+    const scene = await scenes.get(validateSceneId(request.params.sceneId));
+    if (!scene) throw new ApiError(404, 'cue_not_found', 'The requested cue does not exist.');
+    const allLights = await store.list();
+    const targets = scene.ids === 'all' ? allLights : scene.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights.filter((light) => scene.ids.includes(light.id));
+    const lights = await updateLights(targets.map((light) => ({ id: light.id, patch: { on: false, fadeMs: scene.fadeOutMs ?? scene.state.fadeMs ?? 0 } })));
+    await recordHistory({ action: 'Cue release', summary: 'Released Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targets.map((light) => light.id) });
     return { scene, lights, count: lights.length };
   });
 
@@ -1691,7 +2880,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     if (activeScalableCueId === scene.id) activeScalableCueId = null;
     await timecode.removeCue(scene.id);
-    await recordHistory({ action: 'Cue delete', summary: 'Deleted Cue ' + scene.id, fixtureIds: scene.ids === 'all' ? [] : scene.ids });
+    await recordHistory({ action: 'Cue delete', summary: 'Deleted Cue ' + scene.id, fixtureIds: typeof scene.ids === 'string' ? [] : scene.ids });
     return reply.status(204).send();
   });
 
@@ -1702,6 +2891,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!light) throw new ApiError(404, 'light_not_found', `No light exists with ID "${id}".`);
     if (light.kind === 'dmx') await dmxOutput.apply(await store.list(), dmxProfiles.list()).catch(() => undefined);
     await scenes.removeFixture(id);
+    await settings.removeFixtureFromGroups(id);
     await applyActiveScalableCue();
     await recordHistory({ action: 'Fixture delete', summary: 'Deleted ' + light.name, fixtureIds: [id] });
     return reply.status(204).send();

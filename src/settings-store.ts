@@ -1,4 +1,4 @@
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 
 import { ApiError } from './errors.js';
 import { HISTORY_RETENTIONS, type HistoryRetention } from './command-history-store.js';
+import type { FixtureGroupResource } from './types.js';
 
 const scrypt = promisify(scryptCallback);
 
@@ -32,6 +33,7 @@ interface PersistedSettings {
   virtualSubsectionsCount?: number;
   fixtureSortMode?: 'id' | 'seat' | 'custom';
   fixtureOrder?: string[];
+  fixtureGroups?: FixtureGroupResource[];
   portalAccount?: PortalAccount;
 }
 
@@ -48,6 +50,7 @@ export interface PublicSettings {
   virtualSubsectionsCount: number;
   fixtureSortMode: 'id' | 'seat' | 'custom';
   fixtureOrder: string[];
+  fixtureGroups: FixtureGroupResource[];
 }
 
 export interface CloudflaredSettings {
@@ -75,6 +78,7 @@ function cloneSettings(settings: PersistedSettings): PersistedSettings {
     ...(settings.virtualSubsectionsCount === undefined ? {} : { virtualSubsectionsCount: settings.virtualSubsectionsCount }),
     ...(settings.fixtureSortMode ? { fixtureSortMode: settings.fixtureSortMode } : {}),
     ...(settings.fixtureOrder ? { fixtureOrder: [...settings.fixtureOrder] } : {}),
+    ...(settings.fixtureGroups ? { fixtureGroups: settings.fixtureGroups.map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })) } : {}),
     ...(settings.portalAccount ? { portalAccount: { ...settings.portalAccount } } : {}),
   };
 }
@@ -102,6 +106,9 @@ function hasSettingsShape(value: unknown): value is PersistedSettings {
     (settings.virtualSubsectionsCount === undefined || (Number.isInteger(settings.virtualSubsectionsCount) && settings.virtualSubsectionsCount >= 2 && settings.virtualSubsectionsCount <= 12)) &&
     (settings.fixtureSortMode === undefined || ['id', 'seat', 'custom'].includes(settings.fixtureSortMode)) &&
     (settings.fixtureOrder === undefined || (Array.isArray(settings.fixtureOrder) && settings.fixtureOrder.every((id) => typeof id === 'string' && id.length <= 64))) &&
+    (settings.fixtureGroups === undefined || (Array.isArray(settings.fixtureGroups) && settings.fixtureGroups.every((group) =>
+      typeof group === 'object' && group !== null && typeof group.id === 'string' && typeof group.name === 'string' &&
+      typeof group.updatedAt === 'string' && Array.isArray(group.fixtureIds) && group.fixtureIds.every((id) => typeof id === 'string')))) &&
     (account === undefined ||
       (typeof account.username === 'string' &&
         typeof account.passwordSalt === 'string' &&
@@ -161,7 +168,61 @@ export class SettingsStore {
       virtualSubsectionsCount: this.settings.virtualSubsectionsCount ?? 3,
       fixtureSortMode: this.settings.fixtureSortMode ?? 'id',
       fixtureOrder: [...(this.settings.fixtureOrder ?? [])],
+      fixtureGroups: (this.settings.fixtureGroups ?? []).map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })),
     };
+  }
+
+  listFixtureGroups(): FixtureGroupResource[] {
+    return (this.settings.fixtureGroups ?? []).map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] }));
+  }
+
+  async createFixtureGroup(name: string, fixtureIds: string[]): Promise<FixtureGroupResource> {
+    const groups = this.settings.fixtureGroups ?? [];
+    if (groups.some((group) => group.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      throw new ApiError(409, 'fixture_group_already_exists', 'A fixture group with this name already exists.');
+    }
+    const group: FixtureGroupResource = { id: 'group-' + randomUUID().slice(0, 8), name, fixtureIds: [...fixtureIds], updatedAt: new Date().toISOString() };
+    await this.saveFixtureGroups([...groups, group]);
+    return { ...group, fixtureIds: [...group.fixtureIds] };
+  }
+
+  async updateFixtureGroup(id: string, input: { name?: string; fixtureIds?: string[] }): Promise<FixtureGroupResource | undefined> {
+    const groups = this.settings.fixtureGroups ?? [];
+    const current = groups.find((group) => group.id === id);
+    if (!current) return undefined;
+    const name = input.name ?? current.name;
+    if (groups.some((group) => group.id !== id && group.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+      throw new ApiError(409, 'fixture_group_already_exists', 'A fixture group with this name already exists.');
+    }
+    const updated = { ...current, name, fixtureIds: [...(input.fixtureIds ?? current.fixtureIds)], updatedAt: new Date().toISOString() };
+    await this.saveFixtureGroups(groups.map((group) => group.id === id ? updated : group));
+    return { ...updated, fixtureIds: [...updated.fixtureIds] };
+  }
+
+  async removeFixtureGroup(id: string): Promise<FixtureGroupResource | undefined> {
+    const groups = this.settings.fixtureGroups ?? [];
+    const removed = groups.find((group) => group.id === id);
+    if (!removed) return undefined;
+    await this.saveFixtureGroups(groups.filter((group) => group.id !== id));
+    return { ...removed, fixtureIds: [...removed.fixtureIds] };
+  }
+
+  async removeFixtureFromGroups(fixtureId: string): Promise<number> {
+    const groups = this.settings.fixtureGroups ?? [];
+    let changed = 0;
+    const updated = groups.map((group) => {
+      if (!group.fixtureIds.includes(fixtureId)) return group;
+      changed += 1;
+      return { ...group, fixtureIds: group.fixtureIds.filter((id) => id !== fixtureId), updatedAt: new Date().toISOString() };
+    });
+    if (changed) await this.saveFixtureGroups(updated);
+    return changed;
+  }
+
+  private async saveFixtureGroups(fixtureGroups: FixtureGroupResource[]): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    this.settings = { ...this.settings, fixtureGroups: fixtureGroups.map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })) };
+    try { await this.persist(); } catch (error) { this.settings = previous; throw error; }
   }
 
   getCloudflaredSettings(): CloudflaredSettings {

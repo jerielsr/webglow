@@ -12,12 +12,19 @@
     dmxPatchFixtureId: "",
     scenes: [],
     stacks: [],
+    selectedCueIds: new Set(),
+    cueClipboard: [],
     activeCueStackId: "main",
+    editorUndo: [],
+    editorRedo: [],
+    applyingEditorSnapshot: false,
     draggingCueId: null,
     draggingCueStackId: null,
     settings: {},
     status: null,
     selected: new Set(),
+    programmerGuestTarget: false,
+    selectedFixtureGroupId: "",
     deferredInstall: null,
     metricsTimer: null,
     cloudflaredTimer: null,
@@ -60,9 +67,44 @@
     toast.hidden = false;
     toastTimer = window.setTimeout(() => { toast.hidden = true; }, 4200);
   }
+  function isEditorMutation(path, method) {
+    const verb = method.toUpperCase();
+    if (path === "/timecode/program" && verb === "PUT") return true;
+    if (path === "/shows/import" && verb === "POST") return true;
+    if (path === "/scenes" && verb === "POST") return true;
+    if (/^\/scenes\/[^/]+$/.test(path) && ["PATCH", "DELETE"].includes(verb)) return true;
+    if (path === "/cue-stacks" && verb === "POST") return true;
+    if (/^\/cue-stacks\/[^/]+$/.test(path) && ["PATCH", "DELETE"].includes(verb)) return true;
+    if (path === "/cue-stacks/order" && verb === "PUT") return true;
+    if (/^\/cue-stacks\/[^/]+\/(cues\/order|timeline)$/.test(path) && verb === "PUT") return true;
+    if (path === "/chases" && verb === "POST") return true;
+    if (/^\/chases\/[^/]+$/.test(path) && ["PATCH", "DELETE"].includes(verb)) return true;
+    if (path === "/hits" && verb === "POST") return true;
+    if (/^\/hits\/[^/]+$/.test(path) && ["PATCH", "DELETE"].includes(verb)) return true;
+    if (path === "/macros" && verb === "POST") return true;
+    if (/^\/macros\/[^/]+$/.test(path) && ["PATCH", "DELETE"].includes(verb)) return true;
+    return false;
+  }
+  async function fetchEditorSnapshot() {
+    const response = await fetch(API + "/editor/snapshot", { credentials: "same-origin", headers: { Accept: "application/json" }, cache: "no-store" });
+    if (!response.ok) throw new Error("Unable to save the current programming state for undo.");
+    return response.json();
+  }
+  function updateEditorHistoryButtons() {
+    const undo = $("#editor-history-undo");
+    const redo = $("#editor-history-redo");
+    if (undo) undo.disabled = state.editorUndo.length === 0;
+    if (redo) redo.disabled = state.editorRedo.length === 0;
+  }
   async function api(path, options = {}) {
+    const method = (options.method || "GET").toUpperCase();
+    let editorSnapshot = null;
+    if (!state.applyingEditorSnapshot && isEditorMutation(path, method)) {
+      try { editorSnapshot = await fetchEditorSnapshot(); }
+      catch (error) { console.warn("Editor undo snapshot was unavailable.", error); }
+    }
     const response = await fetch(API + path, {
-      method: options.method || "GET",
+      method,
       credentials: "same-origin",
       headers: options.body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -74,7 +116,13 @@
       error.status = response.status;
       throw error;
     }
-    if ((options.method || "GET").toUpperCase() !== "GET" && state.history) {
+    if (editorSnapshot) {
+      state.editorUndo.push(editorSnapshot);
+      if (state.editorUndo.length > 50) state.editorUndo.shift();
+      state.editorRedo = [];
+      updateEditorHistoryButtons();
+    }
+    if (method !== "GET" && state.history) {
       window.setTimeout(() => { void loadHistory(!$("#command-history-panel").hidden).catch(() => undefined); }, 0);
     }
     if (response.status === 204) return undefined;
@@ -125,9 +173,11 @@
     }
   }
   function targetIds() {
+    if (state.programmerGuestTarget) return selectedLights().map((light) => light.id);
     return state.selected.size ? [...state.selected] : "all";
   }
   function selectedLights() {
+    if (state.programmerGuestTarget) return state.lights.filter((light) => light.guest);
     return state.selected.size ? state.lights.filter((light) => state.selected.has(light.id)) : state.lights;
   }
   function effectiveProgrammer() {
@@ -458,19 +508,46 @@
   }
   function updateCommandLine() {
     const target = selectedLights();
-    const fixtureText = state.selected.size
+    const fixtureText = state.programmerGuestTarget
+      ? "Audience guests"
+      : state.selected.size
       ? target.map((light) => String(state.lights.indexOf(light) + 1)).join(" + ")
       : "All";
     $("#command-line").textContent =
       "Fixture " + fixtureText + "  @ " + state.programmer.brightness + "  " +
       state.programmer.color + "  " + state.programmer.pattern + "  Fade " + (effectiveProgrammer().fadeMs / 1000) + "s";
-    $("#programmer-target").textContent = state.selected.size ? state.selected.size + " selected" : "All fixtures";
+    $("#programmer-target").textContent = state.programmerGuestTarget
+      ? "Audience guests · " + target.length + " joined"
+      : state.selected.size ? state.selected.size + " selected" : "All fixtures";
+  }
+  function renderFixtureGroupControls() {
+    const select = $("#fixture-group-select");
+    if (!select) return;
+    const groups = state.settings.fixtureGroups || [];
+    const existingId = groups.some((group) => group.id === state.selectedFixtureGroupId) ? state.selectedFixtureGroupId : "";
+    state.selectedFixtureGroupId = existingId;
+    select.replaceChildren(new Option(groups.length ? "Choose a group" : "No saved groups", ""));
+    groups.forEach((group) => select.append(new Option(group.name + " · " + group.fixtureIds.length + " fixtures", group.id)));
+    select.value = existingId;
+    const selected = groups.find((group) => group.id === existingId);
+    $("#select-fixture-group").disabled = !selected || !selected.fixtureIds.length;
+    $("#fixture-group-on").disabled = !selected || !selected.fixtureIds.length;
+    $("#fixture-group-off").disabled = !selected || !selected.fixtureIds.length;
+    $("#update-fixture-group").disabled = !selected || !state.selected.size;
+    $("#delete-fixture-group").disabled = !selected;
+  }
+  function setCueTargetControls() {
+    const target = $("#cue-target-mode").value;
+    $("#cue-scale-copy").textContent = target === "selected"
+      ? "Scale effects across selected fixtures"
+      : "Re-scale effects as guests join or leave";
   }
   function renderFixtureGrid() {
     const grid = $("#fixture-grid");
     grid.replaceChildren();
     $("#fixture-empty").hidden = state.lights.length > 0;
     $("#fixture-count").textContent = state.lights.length + " fixture" + (state.lights.length === 1 ? "" : "s");
+    renderFixtureGroupControls();
     const mode = state.settings.fixtureSortMode || "id";
     const sectionOrder = new Map((state.settings.seatSections || ["Left", "Center", "Right"]).map((section, index) => [section.toLocaleLowerCase(), index]));
     const customOrder = new Map((state.settings.fixtureOrder || []).map((id, index) => [id, index]));
@@ -511,6 +588,8 @@
       fixture.append(number, label, id, preview);
       fixture.addEventListener("click", () => {
         if (state.justDraggedFixture) { state.justDraggedFixture = false; return; }
+        if (state.programmerGuestTarget) state.selected.clear();
+        state.programmerGuestTarget = false;
         if (state.selected.has(light.id)) state.selected.delete(light.id);
         else state.selected.add(light.id);
         renderFixtureGrid();
@@ -918,7 +997,11 @@
         try { window.localStorage.setItem("webglow.active-cue-stack", candidate.id); } catch {}
         renderCueList();
       });
-      tab.addEventListener("dragstart", (event) => { state.draggingCueStackId = candidate.id; event.dataTransfer?.setData("text/plain", candidate.id); });
+      tab.addEventListener("dragstart", (event) => {
+        state.draggingCueStackId = candidate.id;
+        event.dataTransfer?.setData("text/plain", candidate.id);
+        event.dataTransfer?.setData("application/x-webglow-stack", candidate.id);
+      });
       tab.addEventListener("dragover", (event) => { if (state.draggingCueStackId) event.preventDefault(); });
       tab.addEventListener("drop", (event) => {
         event.preventDefault();
@@ -947,26 +1030,42 @@
     $("#cue-stack-later").disabled = stackIndex < 0 || stackIndex >= state.stacks.length - 1;
     const rank = new Map((stack?.cueOrder || []).map((id, index) => [id, index]));
     const visibleScenes = state.scenes.filter((scene) => scene.stackId === (stack?.id || "main")).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || Number(left.id) - Number(right.id));
+    const knownCueIds = new Set(state.scenes.map((scene) => scene.id));
+    state.selectedCueIds = new Set([...state.selectedCueIds].filter((id) => knownCueIds.has(id)));
+    const moveTarget = $("#cue-move-target");
+    moveTarget.replaceChildren(...state.stacks.map((candidate) => new Option(candidate.name, candidate.id)));
+    moveTarget.value = stack?.id || "";
+    updateCueSelectionControls();
     $("#cue-empty").hidden = visibleScenes.length > 0;
     $("#cue-empty").textContent = stack ? `The ${stack.name} stack is empty. Record a cue or update this stack from the programmer.` : "Create a cue stack to start programming.";
     const active = state.scenes.find((scene) => scene.id === state.activeCueId);
     $("#active-cue").textContent = active ? "Live " + active.id + " · " + active.name : "Standby";
+    const followSelect = $("#cue-follow-id");
+    const priorFollow = followSelect.value;
+    followSelect.replaceChildren(new Option("None", ""), ...state.scenes.map((scene) => new Option(scene.id + " · " + scene.name, scene.id)));
+    followSelect.value = state.scenes.some((scene) => scene.id === priorFollow) ? priorFollow : "";
     visibleScenes.forEach((scene) => {
-      const row = element("article", "cue-row" + (scene.id === state.activeCueId ? " active" : ""));
+      const row = element("article", "cue-row" + (scene.id === state.activeCueId ? " active" : "") + (state.selectedCueIds.has(scene.id) ? " selected" : ""));
       row.draggable = true;
       row.dataset.cueId = scene.id;
-      row.addEventListener("dragstart", (event) => { state.draggingCueId = scene.id; event.dataTransfer?.setData("text/plain", scene.id); });
+      row.addEventListener("dragstart", (event) => {
+        state.draggingCueId = scene.id;
+        event.dataTransfer?.setData("text/plain", scene.id);
+        event.dataTransfer?.setData("application/x-webglow-cue", scene.id);
+        event.dataTransfer?.setData("application/x-webglow-cue-group", JSON.stringify(state.selectedCueIds.has(scene.id) ? [...state.selectedCueIds] : [scene.id]));
+        if (event.dataTransfer) event.dataTransfer.effectAllowed = "copyMove";
+      });
       row.addEventListener("dragover", (event) => { if (state.draggingCueId) event.preventDefault(); });
       row.addEventListener("drop", (event) => {
         event.preventDefault();
         const sourceId = state.draggingCueId || event.dataTransfer?.getData("text/plain");
         if (!sourceId || sourceId === scene.id) return;
-        const ordered = [...visibleScenes];
-        const from = ordered.findIndex((item) => item.id === sourceId);
+        const movingIds = state.selectedCueIds.has(sourceId) ? state.selectedCueIds : new Set([sourceId]);
+        const moving = visibleScenes.filter((item) => movingIds.has(item.id));
+        const ordered = visibleScenes.filter((item) => !movingIds.has(item.id));
         const to = ordered.findIndex((item) => item.id === scene.id);
-        if (from < 0 || to < 0) return;
-        const [moved] = ordered.splice(from, 1);
-        ordered.splice(to, 0, moved);
+        if (!moving.length || to < 0) return;
+        ordered.splice(to, 0, ...moving);
         void api(`/cue-stacks/${encodeURIComponent(stack.id)}/cues/order`, { method: "PUT", body: { cueOrder: ordered.map((item) => item.id) } })
           .then((result) => { state.stacks = state.stacks.map((item) => item.id === result.stack.id ? result.stack : item); renderCueList(); })
           .catch(handleError);
@@ -974,7 +1073,7 @@
       row.append(
         element("strong", "cue-number", scene.id),
         element("span", "cue-name", scene.name),
-        element("span", "cue-targets", (scene.ids === "all" ? "All · dynamic" : scene.ids.length + " selected") + (scene.scaleEffect ? " · scaled" : "")),
+        element("span", "cue-targets", (scene.ids === "all" ? "All · dynamic" : scene.ids === "guests" ? "Guests · dynamic" : scene.ids.length + " selected") + (scene.scaleEffect ? " · scaled" : "")),
         element("span", "cue-fade", (Number(scene.state.fadeMs || 0) / 1000) + " s"),
       );
       const cueNumber = row.querySelector(".cue-number");
@@ -982,18 +1081,29 @@
       grip.title = "Drag to reorder this cue";
       cueNumber.prepend(grip);
       bindTouchReorder(grip, ".cue-row", (item) => item.dataset.cueId, (sourceId, targetId) => {
-        const ordered = [...visibleScenes];
-        const from = ordered.findIndex((item) => item.id === sourceId);
+        const movingIds = state.selectedCueIds.has(sourceId) ? state.selectedCueIds : new Set([sourceId]);
+        const moving = visibleScenes.filter((item) => movingIds.has(item.id));
+        const ordered = visibleScenes.filter((item) => !movingIds.has(item.id));
         const to = ordered.findIndex((item) => item.id === targetId);
-        if (from < 0 || to < 0 || from === to) return;
-        const [moved] = ordered.splice(from, 1);
-        ordered.splice(to, 0, moved);
+        if (!moving.length || to < 0) return;
+        ordered.splice(to, 0, ...moving);
         state.justDraggedCue = true;
         void api(`/cue-stacks/${encodeURIComponent(stack.id)}/cues/order`, { method: "PUT", body: { cueOrder: ordered.map((item) => item.id) } })
           .then((result) => { state.stacks = state.stacks.map((item) => item.id === result.stack.id ? result.stack : item); renderCueList(); })
           .catch(handleError).finally(() => window.setTimeout(() => { state.justDraggedCue = false; }, 220));
       });
       const actions = element("div", "cue-actions");
+      const selectCue = document.createElement("input");
+      selectCue.type = "checkbox";
+      selectCue.className = "cue-select-checkbox";
+      selectCue.checked = state.selectedCueIds.has(scene.id);
+      selectCue.setAttribute("aria-label", "Select cue " + scene.id + " for copy, move, or duplicate");
+      selectCue.addEventListener("change", () => {
+        if (selectCue.checked) state.selectedCueIds.add(scene.id);
+        else state.selectedCueIds.delete(scene.id);
+        renderCueList();
+      });
+      const load = button("Load", "console-button subtle-button");
       const go = button("Go", "console-button go-button");
       const update = button("Update", "console-button subtle-button");
       const earlier = button("↑", "console-button subtle-button order-control");
@@ -1004,16 +1114,26 @@
       const cueIndex = visibleScenes.findIndex((candidate) => candidate.id === scene.id);
       earlier.disabled = cueIndex <= 0;
       later.disabled = cueIndex < 0 || cueIndex >= visibleScenes.length - 1;
+      load.title = "Load this cue into the programmer for editing without changing live output";
+      load.addEventListener("click", () => loadCueToProgrammer(scene));
       go.addEventListener("click", () => runCue(scene));
       update.addEventListener("click", () => { void updateCue(scene); });
       earlier.addEventListener("click", () => { void moveCueOrder(scene.id, -1); });
       later.addEventListener("click", () => { void moveCueOrder(scene.id, 1); });
       deleteCue.addEventListener("click", () => deleteCueById(scene.id));
-      actions.append(go, update, earlier, later, deleteCue);
+      actions.append(selectCue, load, go, update, earlier, later, deleteCue);
       row.append(actions);
       list.append(row);
     });
     state.timecodeConsole?.refreshCueOptions();
+  }
+  function updateCueSelectionControls() {
+    const count = state.selectedCueIds.size;
+    $("#cue-selection-count").textContent = count ? count + " cue" + (count === 1 ? "" : "s") + " selected" : state.cueClipboard.length ? "Clipboard · " + state.cueClipboard.length + " cue" + (state.cueClipboard.length === 1 ? "" : "s") : "No cues selected";
+    $("#cue-copy-selected").disabled = count === 0;
+    $("#cue-duplicate-selected").disabled = count === 0;
+    $("#cue-paste-selected").disabled = state.cueClipboard.length === 0;
+    $("#cue-move-selected").disabled = count === 0 || !$("#cue-move-target").value || state.selectedCueIds.size === 0;
   }
   async function moveCueOrder(cueId, direction) {
     const stack = state.stacks.find((candidate) => candidate.id === state.activeCueStackId);
@@ -1210,6 +1330,32 @@
       notify(direction === "undo" ? "Output change undone." : "Output change redone.", "success");
     } catch (error) { handleError(error); }
   }
+  async function moveEditorHistory(direction) {
+    const source = direction === "undo" ? state.editorUndo : state.editorRedo;
+    const destination = direction === "undo" ? state.editorRedo : state.editorUndo;
+    if (!source.length) return;
+    let current;
+    let target;
+    try {
+      current = await fetchEditorSnapshot();
+      target = source.pop();
+      state.applyingEditorSnapshot = true;
+      await api("/editor/snapshot", { method: "PUT", body: target });
+      destination.push(current);
+      updateEditorHistoryButtons();
+      state.timecodeConsole?.stopPlayback();
+      state.timecodeConsole?.stopSongRecording(true, false);
+      await Promise.all([loadScenes(), loadLights()]);
+      await state.timecodeConsole?.load();
+      notify(direction === "undo" ? "Programming edit undone." : "Programming edit redone.", "success");
+    } catch (error) {
+      if (target) source.push(target);
+      handleError(error);
+    } finally {
+      state.applyingEditorSnapshot = false;
+      updateEditorHistoryButtons();
+    }
+  }
   function renderMediaLibrary() {
     const list = $("#media-library");
     list.replaceChildren();
@@ -1318,8 +1464,9 @@
     $("#monitor-updated").textContent = "Last refreshed " + new Date().toLocaleTimeString() + ". Values update every 15 seconds while the portal is open.";
   }
   async function loadLights() {
-    const result = await api("/lights");
+    const [result, groupResult] = await Promise.all([api("/lights"), api("/fixture-groups")]);
     state.lights = (result.lights || []).sort((left, right) => left.id.localeCompare(right.id));
+    state.settings.fixtureGroups = groupResult.groups || [];
     const existing = new Set(state.lights.map((light) => light.id));
     state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
     renderFixtureGrid();
@@ -1359,6 +1506,7 @@
     $("#virtual-subsections-count").value = String(state.settings.virtualSubsectionsCount || 3);
     $("#virtual-subsections-count-field").hidden = !$("#virtual-subsections-enabled").checked;
     $("#fixture-sort-mode").value = state.settings.fixtureSortMode || "id";
+    renderFixtureGroupControls();
     renderFixtureGrid();
     renderSettingsCategory(document.querySelector("[data-settings-tab].active")?.dataset.settingsTab || "display");
     void loadCloudflared().catch(handleError);
@@ -1439,12 +1587,18 @@
     }
     state.liveApplyInFlight = true;
     try {
+      if (state.programmerGuestTarget && !state.lights.some((light) => light.guest)) {
+        $("#live-programmer-status").textContent = "Waiting for audience guests";
+        return;
+      }
       const program = effectiveProgrammer();
+      const programmedTargets = targetIds();
       const useChaseHelper = program.pattern === "chase" && !program.layers?.length && !state.programmer.mediaTouched;
       const result = useChaseHelper
-        ? await api("/lights/chase", { method: "POST", body: { ids: targetIds(), color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } })
-        : await api("/lights/batch", { method: "POST", body: { ids: targetIds(), state: program, direction: $("#program-direction").value } });
+        ? await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } })
+        : await api("/lights/batch", { method: "POST", body: { ids: programmedTargets, state: program, direction: $("#program-direction").value } });
       state.lights = result.lights || state.lights;
+      state.timecodeConsole?.recordProgrammerSnapshot(program, programmedTargets);
       renderFixtureGrid();
       renderSetupLights();
       const message = "Live on " + result.count + " fixture" + (result.count === 1 ? "" : "s");
@@ -1461,13 +1615,19 @@
   }
   async function makeChase() {
     syncProgrammerFromInputs();
+    if (state.programmerGuestTarget && !state.lights.some((light) => light.guest)) {
+      notify("This programmer target is waiting for audience guests to join.", "error");
+      return;
+    }
     try {
       const program = effectiveProgrammer();
+      const programmedTargets = targetIds();
       const useBatch = program.pattern === "multi-chase" || Boolean(program.layers?.length) || state.programmer.mediaTouched;
       const result = useBatch
-        ? await api("/lights/batch", { method: "POST", body: { ids: targetIds(), state: program, direction: $("#program-direction").value } })
-        : await api("/lights/chase", { method: "POST", body: { ids: targetIds(), color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } });
+        ? await api("/lights/batch", { method: "POST", body: { ids: programmedTargets, state: program, direction: $("#program-direction").value } })
+        : await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } });
       state.lights = result.lights || state.lights;
+      state.timecodeConsole?.recordProgrammerSnapshot(program, programmedTargets);
       renderFixtureGrid();
       renderSetupLights();
       notify("Chase created.", "success");
@@ -1476,8 +1636,11 @@
   async function flashFixtures() {
     const before = selectedLights().map((light) => ({ id: light.id, state: { ...light.state } }));
     if (!before.length) return;
+    const recordPosition = state.timecodeConsole?.shouldRecordLiveCue() ? state.timecodeConsole.getLiveRecordPosition() : null;
+    const stackRecordPosition = state.timecodeConsole?.getStackRecordPosition() || null;
     try {
       await api("/lights/batch", { method: "POST", body: { ids: targetIds(), state: { on: true, brightness: 100, fadeMs: 0 } } });
+      await state.timecodeConsole?.recordManualTimecodeEvent("flash", {}, recordPosition, 350, "Flash", stackRecordPosition);
       window.setTimeout(() => {
         void Promise.all(before.map((light) => api("/lights/" + encodeURIComponent(light.id), {
           method: "PATCH",
@@ -1505,8 +1668,11 @@
         notify("Blackout released; previous live fixtures restored.", "success");
         return;
       }
+      const recordPosition = state.timecodeConsole?.shouldRecordLiveCue() ? state.timecodeConsole.getLiveRecordPosition() : null;
+      const stackRecordPosition = state.timecodeConsole?.getStackRecordPosition() || null;
       state.blackoutRestoreIds = state.lights.filter((light) => light.state.on).map((light) => light.id);
       await api("/lights/batch", { method: "POST", body: { ids: "all", state: { on: false, fadeMs: 0 } } });
+      await state.timecodeConsole?.recordManualTimecodeEvent("blackout", {}, recordPosition, 0, "Blackout", stackRecordPosition);
       state.blackoutActive = true;
       renderBlackoutState();
       await loadLights();
@@ -1521,19 +1687,92 @@
       notify("Output restored.", "success");
     } catch (error) { handleError(error); }
   }
+  function selectedFixtureGroup() {
+    return (state.settings.fixtureGroups || []).find((group) => group.id === state.selectedFixtureGroupId);
+  }
+  function chooseFixtureGroup() {
+    const group = selectedFixtureGroup();
+    if (!group) return;
+    const known = new Set(state.lights.map((light) => light.id));
+    state.programmerGuestTarget = false;
+    state.selected = new Set(group.fixtureIds.filter((id) => known.has(id)));
+    renderFixtureGrid();
+    updateCommandLine();
+    notify("Selected " + state.selected.size + " fixtures from “" + group.name + "”.", "success");
+  }
+  async function setFixtureGroupOutput(on) {
+    const group = selectedFixtureGroup();
+    if (!group) { notify("Choose a fixture group first.", "error"); return; }
+    try {
+      const result = await api("/fixture-groups/" + encodeURIComponent(group.id) + "/go", {
+        method: "POST",
+        body: { state: { on, fadeMs: effectiveProgrammer().fadeMs } },
+      });
+      const updated = new Map((result.lights || []).map((light) => [light.id, light]));
+      state.lights = state.lights.map((light) => updated.get(light.id) || light);
+      renderFixtureGrid();
+      renderSetupLights();
+      notify(group.name + (on ? " on." : " off."), "success");
+    } catch (error) { handleError(error); }
+  }
+  async function saveFixtureGroup() {
+    const name = $("#fixture-group-name").value.trim();
+    const fixtureIds = [...state.selected];
+    if (!name) { notify("Enter a name for this fixture group.", "error"); return; }
+    if (!fixtureIds.length) { notify("Select fixtures to save as a group.", "error"); return; }
+    try {
+      const result = await api("/fixture-groups", { method: "POST", body: { name, fixtureIds } });
+      state.settings.fixtureGroups = [...(state.settings.fixtureGroups || []), result.group];
+      state.selectedFixtureGroupId = result.group.id;
+      $("#fixture-group-name").value = result.group.name;
+      renderFixtureGroupControls();
+      notify("Fixture group “" + result.group.name + "” saved.", "success");
+    } catch (error) { handleError(error); }
+  }
+  async function updateFixtureGroup() {
+    const group = selectedFixtureGroup();
+    if (!group) { notify("Choose a fixture group to edit.", "error"); return; }
+    if (!state.selected.size) { notify("Select the fixtures that should belong to this group.", "error"); return; }
+    const name = $("#fixture-group-name").value.trim();
+    try {
+      const result = await api("/fixture-groups/" + encodeURIComponent(group.id), {
+        method: "PATCH",
+        body: { fixtureIds: [...state.selected], ...(name && name !== group.name ? { name } : {}) },
+      });
+      state.settings.fixtureGroups = state.settings.fixtureGroups.map((candidate) => candidate.id === group.id ? result.group : candidate);
+      $("#fixture-group-name").value = result.group.name;
+      renderFixtureGroupControls();
+      notify("Fixture group “" + result.group.name + "” updated.", "success");
+    } catch (error) { handleError(error); }
+  }
+  async function deleteFixtureGroup() {
+    const group = selectedFixtureGroup();
+    if (!group || !window.confirm("Delete fixture group “" + group.name + "”?")) return;
+    try {
+      await api("/fixture-groups/" + encodeURIComponent(group.id), { method: "DELETE" });
+      state.settings.fixtureGroups = state.settings.fixtureGroups.filter((candidate) => candidate.id !== group.id);
+      state.selectedFixtureGroupId = "";
+      $("#fixture-group-name").value = "";
+      renderFixtureGroupControls();
+      notify("Fixture group deleted.", "success");
+    } catch (error) { handleError(error); }
+  }
   async function recordCue() {
     syncProgrammerFromInputs();
     const recordLive = $("#timecode-live-record").checked;
     if (recordLive && !state.timecodeConsole?.canRecordLiveCue()) {
-      notify("Select a song timeline, arm LTC, and wait for a locked signal before recording live.", "error");
+      notify("Start song recording, or select a timeline, arm LTC, and wait for a locked signal.", "error");
       return;
     }
+    const recordPosition = recordLive ? state.timecodeConsole.getLiveRecordPosition() : null;
+    const stackRecordPosition = state.timecodeConsole?.getStackRecordPosition() || null;
     try {
       const id = $("#cue-number").value.trim();
       const name = $("#cue-name").value.trim();
       const targetMode = $("#cue-target-mode").value;
+      const metadata = readCueMetadata(false);
       if (targetMode === "selected" && !state.selected.size) {
-        notify("Select fixtures or choose All current & future for a dynamic cue.", "error");
+        notify("Select fixtures, choose Audience guests, or choose All fixtures for a dynamic cue.", "error");
         return;
       }
       const result = await api("/scenes", {
@@ -1542,7 +1781,8 @@
           id,
           stackId: state.activeCueStackId,
           ...(name ? { name } : {}),
-          ids: targetMode === "all" ? "all" : [...state.selected],
+          ...metadata,
+          ids: targetMode === "selected" ? [...state.selected] : targetMode,
           state: getStoredCueState(),
           scaleEffect: $("#cue-scale-effect").checked,
           ...(state.programmerAttributes.has("effect") ? { effectDirection: $("#program-direction").value } : {}),
@@ -1555,7 +1795,8 @@
       state.activeCueStackId = result.scene.stackId;
       try { window.localStorage.setItem("webglow.active-cue-stack", state.activeCueStackId); } catch {}
       renderCueList();
-      if (recordLive) await state.timecodeConsole.recordCueAtCurrentLtc(result.scene.id);
+      await state.timecodeConsole?.recordStackCue(result.scene.id, result.scene.stackId, stackRecordPosition);
+      if (recordLive) await state.timecodeConsole.recordCueAtCurrentLtc(result.scene.id, recordPosition);
       const next = Number(id) + 1;
       if (Number.isFinite(next)) $("#cue-number").value = String(next);
       $("#cue-name").value = "";
@@ -1566,16 +1807,18 @@
   async function updateCue(scene) {
     const targetMode = $("#cue-target-mode").value;
     if (targetMode === "selected" && !state.selected.size) {
-      notify("Select fixtures or choose All current & future before updating targets.", "error");
+      notify("Select fixtures, choose Audience guests, or choose All fixtures before updating targets.", "error");
       return;
     }
     try {
       const result = await api("/scenes/" + encodeURIComponent(scene.id), {
         method: "PATCH",
         body: {
+          name: $("#cue-name").value.trim() || scene.name,
+          ...readCueMetadata(true),
           state: { ...scene.state, ...getStoredCueState() },
           stackId: state.activeCueStackId,
-          ids: targetMode === "all" ? "all" : [...state.selected],
+          ids: targetMode === "selected" ? [...state.selected] : targetMode,
           scaleEffect: $("#cue-scale-effect").checked,
           ...(state.programmerAttributes.has("effect") ? { effectDirection: $("#program-direction").value } : {}),
         },
@@ -1584,6 +1827,25 @@
       await loadScenes();
       notify("Cue " + scene.id + " updated from the programmer.", "success");
     } catch (error) { handleError(error); }
+  }
+  function readCueMetadata(clearFollow) {
+    const attributeTimings = {};
+    for (const [group, selector] of [["intensity", "#cue-intensity-timing"], ["colour", "#cue-colour-timing"], ["effect", "#cue-effect-timing"], ["media", "#cue-media-timing"]]) {
+      const value = $(selector).value.trim();
+      if (!value) continue;
+      const match = value.match(/^(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?$/);
+      if (!match) throw new Error("Enter attribute timing as fade milliseconds or fade,delay milliseconds.");
+      attributeTimings[group] = { fadeMs: Number(match[1]), delayMs: Number(match[2] || 0) };
+    }
+    const followCueId = $("#cue-follow-id").value;
+    return {
+      delayMs: Number($("#cue-delay-ms").value || 0),
+      fadeOutMs: Number($("#cue-fade-out-ms").value || 0),
+      followDelayMs: Number($("#cue-follow-delay-ms").value || 0),
+      notes: $("#cue-notes").value.trim(),
+      ...(Object.keys(attributeTimings).length || clearFollow ? { attributeTimings } : {}),
+      ...(followCueId ? { followCueId } : clearFollow ? { followCueId: null } : {}),
+    };
   }
   function runCueStep(direction) {
     const stack = state.stacks.find((candidate) => candidate.id === state.activeCueStackId);
@@ -1601,7 +1863,16 @@
   }
   async function runCue(scene) {
     try {
+      const recordPosition = state.timecodeConsole?.shouldRecordLiveCue()
+        ? state.timecodeConsole.getLiveRecordPosition()
+        : null;
+      const stackRecordPosition = state.timecodeConsole?.getStackRecordPosition() || null;
       const result = await api("/scenes/" + encodeURIComponent(scene.id) + "/go", { method: "POST" });
+      await state.timecodeConsole?.recordStackCue(scene.id, scene.stackId, stackRecordPosition);
+      if (recordPosition) {
+        try { await state.timecodeConsole.recordCueAtCurrentLtc(scene.id, recordPosition); }
+        catch (error) { handleError(error); }
+      }
       state.lights = result.lights || state.lights;
       state.activeCueId = scene.id;
       try { window.localStorage.setItem("webglow.active-cue", scene.id); } catch {}
@@ -1611,6 +1882,31 @@
       setStatus("Cue " + scene.id + " live", "success");
       notify("Cue " + scene.id + " is live.", "success");
     } catch (error) { handleError(error); }
+  }
+  function loadCueToProgrammer(scene) {
+    setProgrammerInputs(scene.state || {});
+    $("#program-direction").value = scene.effectDirection || "forward";
+    $("#cue-number").value = scene.id;
+    $("#cue-name").value = scene.name;
+    $("#cue-notes").value = scene.notes || "";
+    $("#cue-delay-ms").value = String(scene.delayMs || 0);
+    $("#cue-fade-out-ms").value = String(scene.fadeOutMs || 0);
+    $("#cue-follow-id").value = scene.followCueId || "";
+    $("#cue-follow-delay-ms").value = String(scene.followDelayMs || 0);
+    for (const [group, selector] of [["intensity", "#cue-intensity-timing"], ["colour", "#cue-colour-timing"], ["effect", "#cue-effect-timing"], ["media", "#cue-media-timing"]]) {
+      const timing = scene.attributeTimings?.[group];
+      $(selector).value = timing ? String(timing.fadeMs) + "," + String(timing.delayMs) : "";
+    }
+    $("#cue-scale-effect").checked = scene.scaleEffect === true;
+    $("#cue-target-mode").value = scene.ids === "all" ? "all" : scene.ids === "guests" ? "guests" : "selected";
+    state.programmerGuestTarget = scene.ids === "guests";
+    state.selected = scene.ids === "guests"
+      ? new Set(state.lights.filter((light) => light.guest).map((light) => light.id))
+      : new Set(Array.isArray(scene.ids) ? scene.ids.filter((id) => state.lights.some((light) => light.id === id)) : []);
+    setCueTargetControls();
+    renderFixtureGrid();
+    updateCommandLine();
+    notify("Cue " + scene.id + " loaded into the live programmer. Adjust the look, then choose Update to save those values to the cue.", "success");
   }
   async function deleteCueById(id) {
     if (!window.confirm("Delete Cue " + id + "?")) return;
@@ -1623,6 +1919,71 @@
       }
       renderCueList();
       notify("Cue " + id + " deleted.", "success");
+    } catch (error) { handleError(error); }
+  }
+  function allocateCueIds(count) {
+    const used = new Set(state.scenes.map((scene) => scene.id));
+    const result = [];
+    for (let candidate = 1; candidate <= 999 && result.length < count; candidate += 1) {
+      if (!used.has(String(candidate))) { result.push(String(candidate)); used.add(String(candidate)); }
+    }
+    if (result.length !== count) throw new Error("No free cue numbers remain. Remove an unused cue number first.");
+    return result;
+  }
+  function copySelectedCues() {
+    const selected = state.scenes.filter((scene) => state.selectedCueIds.has(scene.id));
+    if (!selected.length) return;
+    state.cueClipboard = structuredClone(selected);
+    updateCueSelectionControls();
+    notify(selected.length + " cue" + (selected.length === 1 ? "" : "s") + " copied.", "success");
+  }
+  async function pasteCueCopies(targetStackId, nameSuffix = " copy") {
+    const sources = state.cueClipboard;
+    if (!sources.length) return;
+    const ids = allocateCueIds(sources.length);
+    const remap = new Map(sources.map((scene, index) => [scene.id, ids[index]]));
+    const created = [];
+    try {
+      for (let index = 0; index < sources.length; index += 1) {
+        const source = sources[index];
+        const result = await api("/scenes", { method: "POST", body: {
+          id: ids[index],
+          name: (source.name || "Cue") + nameSuffix,
+          ...(source.label === undefined ? {} : { label: source.label }),
+          ...(source.notes === undefined ? {} : { notes: source.notes }),
+          stackId: targetStackId,
+          ids: source.ids,
+          state: source.state,
+          ...(source.attributeTimings === undefined ? {} : { attributeTimings: source.attributeTimings }),
+          ...(source.delayMs === undefined ? {} : { delayMs: source.delayMs }),
+          ...(source.fadeOutMs === undefined ? {} : { fadeOutMs: source.fadeOutMs }),
+          ...(source.followCueId === undefined ? {} : { followCueId: remap.get(source.followCueId) || source.followCueId }),
+          ...(source.followDelayMs === undefined ? {} : { followDelayMs: source.followDelayMs }),
+          ...(source.scaleEffect === undefined ? {} : { scaleEffect: source.scaleEffect }),
+          ...(source.effectDirection === undefined ? {} : { effectDirection: source.effectDirection }),
+        } });
+        created.push(result.scene);
+      }
+      await loadScenes();
+      state.selectedCueIds = new Set(created.map((scene) => scene.id));
+      renderCueList();
+      notify("Created " + created.length + " cue" + (created.length === 1 ? "" : "s") + " in " + (state.stacks.find((stack) => stack.id === targetStackId)?.name || "the selected stack") + ".", "success");
+    } catch (error) { handleError(error); }
+  }
+  async function duplicateSelectedCues() {
+    const selected = state.scenes.filter((scene) => state.selectedCueIds.has(scene.id));
+    if (!selected.length) return;
+    state.cueClipboard = structuredClone(selected);
+    await pasteCueCopies(state.activeCueStackId, " copy");
+  }
+  async function moveSelectedCues() {
+    const targetStackId = $("#cue-move-target").value;
+    const selected = state.scenes.filter((scene) => state.selectedCueIds.has(scene.id) && scene.stackId !== targetStackId);
+    if (!targetStackId || !selected.length) return;
+    try {
+      for (const scene of selected) await api("/scenes/" + encodeURIComponent(scene.id), { method: "PATCH", body: { stackId: targetStackId } });
+      await loadScenes();
+      notify("Moved " + selected.length + " cue" + (selected.length === 1 ? "" : "s") + " into " + (state.stacks.find((stack) => stack.id === targetStackId)?.name || "the selected stack") + ".", "success");
     } catch (error) { handleError(error); }
   }
   function switchView(path, replace) {
@@ -1683,7 +2044,17 @@
       await Promise.all([loadLights(), loadScenes(), loadSettings(), loadMetrics(), loadGuests(), loadHistory(), loadMedia(), loadDmxSetup()]);
       if (!state.timecodeConsole) {
         const { TimecodeConsole } = await import("/timecode-console.js");
-        state.timecodeConsole = new TimecodeConsole({ api, getScenes: () => state.scenes, getStacks: () => state.stacks, notify, handleError });
+        state.timecodeConsole = new TimecodeConsole({
+          api,
+          getScenes: () => state.scenes,
+          getStacks: () => state.stacks,
+          getActiveStackId: () => state.activeCueStackId,
+          getProgrammer: () => ({ ...effectiveProgrammer(), ids: [...state.selected], target: $("#cue-target-mode").value }),
+          getSelectedFixtureIds: () => [...state.selected],
+          getFixtureGroups: () => state.settings.fixtureGroups || [],
+          notify,
+          handleError,
+        });
       }
       await state.timecodeConsole.load();
       switchView(window.location.pathname, true);
@@ -1735,13 +2106,16 @@
     const fixtureCount = Array.isArray(showfile?.fixtures) ? showfile.fixtures.length : 0;
     const cueCount = Array.isArray(showfile?.cues) ? showfile.cues.length : 0;
     const timelineCount = Array.isArray(showfile?.timecode?.sequences) ? showfile.timecode.sequences.length : 0;
-    const message = `Load “${file.name}”? This replaces ${fixtureCount} configured fixture(s), ${cueCount} cue(s), cue stacks, timelines and audience-section ordering. Guest lights and portal/server settings are preserved. WLED fixtures may change output.`;
+    const message = `Load “${file.name}”? This replaces ${fixtureCount} configured fixture(s), ${cueCount} cue(s), cue stacks, timelines and audience-section ordering. Guest lights, fixture groups and portal/server settings are preserved. WLED fixtures may change output.`;
     if (!window.confirm(message)) return;
     const input = $("#showfile-import");
     input.disabled = true;
     setStatus("Loading showfile…");
     try {
       const result = await api("/showfile", { method: "PUT", body: showfile });
+      state.editorUndo = [];
+      state.editorRedo = [];
+      updateEditorHistoryButtons();
       try {
         window.localStorage.removeItem("webglow.active-cue");
         window.localStorage.removeItem("webglow.active-cue-stack");
@@ -1849,6 +2223,21 @@
   });
   $("#history-undo").addEventListener("click", () => { void moveHistory("undo"); });
   $("#history-redo").addEventListener("click", () => { void moveHistory("redo"); });
+  $("#editor-history-undo").addEventListener("click", () => { void moveEditorHistory("undo"); });
+  $("#editor-history-redo").addEventListener("click", () => { void moveEditorHistory("redo"); });
+  document.addEventListener("keydown", (event) => {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+    const key = event.key.toLocaleLowerCase();
+    if (key === "z" && event.shiftKey || key === "y") {
+      event.preventDefault();
+      void moveEditorHistory("redo");
+    } else if (key === "z") {
+      event.preventDefault();
+      void moveEditorHistory("undo");
+    }
+  });
   $("#history-load-older").addEventListener("click", async (event) => {
     const control = event.currentTarget;
     control.disabled = true;
@@ -2020,6 +2409,7 @@
       else notify("Programmer cleared to defaults; no cue is currently active.", "success");
       return;
     }
+    state.programmerGuestTarget = false;
     state.selected.clear();
     renderFixtureGrid();
     state.clearArmed = true;
@@ -2027,11 +2417,34 @@
     state.clearTimer = window.setTimeout(() => { state.clearArmed = false; state.clearTimer = null; }, 1100);
   });
   $("#all-fixtures").addEventListener("click", () => {
+    state.programmerGuestTarget = false;
     state.selected = new Set(state.lights.map((light) => light.id));
     renderFixtureGrid();
     notify("All fixtures selected.", "success");
   });
+  $("#fixture-group-select").addEventListener("change", (event) => {
+    state.selectedFixtureGroupId = event.currentTarget.value;
+    const group = selectedFixtureGroup();
+    $("#fixture-group-name").value = group?.name || "";
+    renderFixtureGroupControls();
+  });
+  $("#select-fixture-group").addEventListener("click", chooseFixtureGroup);
+  $("#fixture-group-on").addEventListener("click", () => { void setFixtureGroupOutput(true); });
+  $("#fixture-group-off").addEventListener("click", () => { void setFixtureGroupOutput(false); });
+  $("#save-fixture-group").addEventListener("click", () => { void saveFixtureGroup(); });
+  $("#update-fixture-group").addEventListener("click", () => { void updateFixtureGroup(); });
+  $("#delete-fixture-group").addEventListener("click", () => { void deleteFixtureGroup(); });
+  $("#cue-target-mode").addEventListener("change", () => {
+    if (["guests", "all"].includes($("#cue-target-mode").value)) $("#cue-scale-effect").checked = true;
+    setCueTargetControls();
+  });
+  setCueTargetControls();
   $("#record-cue").addEventListener("click", recordCue);
+  $("#cue-copy-selected").addEventListener("click", copySelectedCues);
+  $("#cue-paste-selected").addEventListener("click", () => { void pasteCueCopies(state.activeCueStackId); });
+  $("#cue-duplicate-selected").addEventListener("click", () => { void duplicateSelectedCues(); });
+  $("#cue-move-selected").addEventListener("click", () => { void moveSelectedCues(); });
+  $("#cue-move-target").addEventListener("change", updateCueSelectionControls);
   $("#cue-stack-earlier").addEventListener("click", () => { void moveStackOrder(-1); });
   $("#cue-stack-later").addEventListener("click", () => { void moveStackOrder(1); });
   $("#create-cue-stack").addEventListener("click", async () => {

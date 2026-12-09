@@ -5,11 +5,26 @@ import {
   TIMECODE_RATES,
   type CreateLightInput,
   type CreateSceneInput,
+  type CueAttribute,
+  type CueAttributeTiming,
+  type ChaseDirection,
+  type ChaseResource,
   type ColorTransition,
   type EffectDirection,
   type LightPatch,
+  type HitResource,
+  type HitRetriggerPolicy,
+  type MacroResource,
+  type SeekBehavior,
+  type TimecodeLossBehavior,
+  type TimelineDisplayMode,
+  type TimelineSnapMode,
+  type TimecodeEventType,
   type TimecodeProgram,
   type TimecodeRate,
+  type TimecodeSequence,
+  type TimecodeSegment,
+  type TimecodeMarker,
   type UpdateSceneInput,
   type VisualEffectLayer,
   VISUAL_LAYER_PATTERNS,
@@ -21,6 +36,8 @@ export interface BatchLightPatchInput {
   state: LightPatch;
   direction?: EffectDirection;
 }
+
+export type SceneTargetIds = 'all' | 'guests' | string[];
 
 export interface ChaseInput {
   ids: 'all' | string[];
@@ -90,6 +107,11 @@ function validateTargetIds(value: unknown): 'all' | string[] {
   }
 
   return ids;
+}
+
+function validateSceneTargetIds(value: unknown): SceneTargetIds {
+  if (value === 'guests') return value;
+  return validateTargetIds(value);
 }
 
 export function validateLightId(value: string): string {
@@ -447,9 +469,9 @@ export function validateChase(value: unknown): ChaseInput {
 
 export function validateCreateScene(value: unknown): CreateSceneInput {
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['id', 'name', 'stackId', 'ids', 'state', 'scaleEffect', 'effectDirection']);
+  rejectUnknownKeys(record, ['id', 'name', 'label', 'notes', 'stackId', 'ids', 'state', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const id = validateSceneId(record.id);
-  const ids = validateTargetIds(record.ids);
+  const ids = validateSceneTargetIds(record.ids);
   const state = validateLightPatch(record.state);
   if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) {
     throw new ApiError(400, 'invalid_request', 'Cue state can only include output fields.', { field: 'state' });
@@ -470,17 +492,26 @@ export function validateCreateScene(value: unknown): CreateSceneInput {
   if (record.name !== undefined) {
     input.name = validateName(record.name);
   }
+  if (record.label !== undefined) input.label = validateName(record.label);
+  if (record.notes !== undefined) input.notes = validateText(record.notes, 'notes', 2_000);
   if (record.stackId !== undefined) input.stackId = validateCueStackId(record.stackId);
+  if (record.attributeTimings !== undefined) input.attributeTimings = validateCueAttributeTimings(record.attributeTimings);
+  if (record.delayMs !== undefined) input.delayMs = validateBoundedNumber(record.delayMs, 'delayMs', 0, 60_000);
+  if (record.fadeOutMs !== undefined) input.fadeOutMs = validateBoundedNumber(record.fadeOutMs, 'fadeOutMs', 0, 60_000);
+  if (record.followCueId !== undefined) input.followCueId = validateSceneId(record.followCueId);
+  if (record.followDelayMs !== undefined) input.followDelayMs = validateBoundedNumber(record.followDelayMs, 'followDelayMs', 0, 600_000);
   return input;
 }
 
 export function validateUpdateScene(value: unknown): UpdateSceneInput {
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['name', 'stackId', 'ids', 'state', 'scaleEffect', 'effectDirection']);
+  rejectUnknownKeys(record, ['name', 'label', 'notes', 'stackId', 'ids', 'state', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const input: UpdateSceneInput = {};
   if (record.name !== undefined) input.name = validateName(record.name);
+  if (record.label !== undefined) input.label = validateName(record.label);
+  if (record.notes !== undefined) input.notes = validateText(record.notes, 'notes', 2_000);
   if (record.stackId !== undefined) input.stackId = validateCueStackId(record.stackId);
-  if (record.ids !== undefined) input.ids = validateTargetIds(record.ids);
+  if (record.ids !== undefined) input.ids = validateSceneTargetIds(record.ids);
   if (record.state !== undefined) {
     const state = validateLightPatch(record.state);
     if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) {
@@ -496,8 +527,35 @@ export function validateUpdateScene(value: unknown): UpdateSceneInput {
     if (!EFFECT_DIRECTIONS.includes(record.effectDirection as (typeof EFFECT_DIRECTIONS)[number])) throw new ApiError(400, 'invalid_request', 'effectDirection must be a supported fixture or section direction.', { field: 'effectDirection' });
     input.effectDirection = record.effectDirection as CreateSceneInput['effectDirection'];
   }
+  if (record.attributeTimings !== undefined) input.attributeTimings = validateCueAttributeTimings(record.attributeTimings);
+  if (record.delayMs !== undefined) input.delayMs = validateBoundedNumber(record.delayMs, 'delayMs', 0, 60_000);
+  if (record.fadeOutMs !== undefined) input.fadeOutMs = validateBoundedNumber(record.fadeOutMs, 'fadeOutMs', 0, 60_000);
+  if (record.followCueId === null) input.followCueId = null;
+  else if (record.followCueId !== undefined) input.followCueId = validateSceneId(record.followCueId);
+  if (record.followDelayMs !== undefined) input.followDelayMs = validateBoundedNumber(record.followDelayMs, 'followDelayMs', 0, 600_000);
   if (!Object.keys(input).length) throw new ApiError(400, 'invalid_request', 'Provide at least one cue field to update.');
   return input;
+}
+
+function validateText(value: unknown, field: string, maximum: number): string {
+  if (typeof value !== 'string' || value.length > maximum) throw new ApiError(400, 'invalid_request', `${field} must be text up to ${maximum} characters.`, { field });
+  return value.trim();
+}
+
+function validateCueAttributeTimings(value: unknown): Partial<Record<CueAttribute, CueAttributeTiming>> {
+  const record = asRecord(value, 'attributeTimings');
+  rejectUnknownKeys(record, ['intensity', 'colour', 'effect', 'media']);
+  const result: Partial<Record<CueAttribute, CueAttributeTiming>> = {};
+  for (const key of ['intensity', 'colour', 'effect', 'media'] as const) {
+    if (record[key] === undefined) continue;
+    const timing = asRecord(record[key], `attributeTimings.${key}`);
+    rejectUnknownKeys(timing, ['fadeMs', 'delayMs']);
+    result[key] = {
+      fadeMs: validateBoundedNumber(timing.fadeMs ?? 0, `attributeTimings.${key}.fadeMs`, 0, 60_000),
+      delayMs: validateBoundedNumber(timing.delayMs ?? 0, `attributeTimings.${key}.delayMs`, 0, 600_000),
+    };
+  }
+  return result;
 }
 
 function timecodeDayFrames(rate: TimecodeRate): number {
@@ -513,66 +571,293 @@ function validateTimelineId(value: unknown, field: string): string {
   return value;
 }
 
-function validateTimelineFrame(value: unknown, field: string, maximum: number): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value >= maximum) {
-    throw new ApiError(400, 'invalid_timecode_program', `${field} must be a frame number within the 24-hour timecode day.`, { field });
+function validateTimelineFrame(value: unknown, field: string, maximum: number, allowEnd = false): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (allowEnd ? value > maximum : value >= maximum)) {
+    throw new ApiError(400, 'invalid_timecode_program', `${field} must be a position within the 24-hour timecode day.`, { field });
   }
-  return value;
+  return Math.round(value * 1_000) / 1_000;
+}
+
+function validateTimelineTime(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 86_400_000) {
+    throw new ApiError(400, 'invalid_timecode_program', `${field} must be milliseconds within the 24-hour timecode day.`, { field });
+  }
+  return Math.round(value * 1_000) / 1_000;
+}
+
+function validateMarker(value: unknown, field: string, maximum: number): TimecodeMarker {
+  const marker = asRecord(value, field);
+  rejectUnknownKeys(marker, ['id', 'frame', 'timeMs', 'name']);
+  return {
+    id: validateTimelineId(marker.id, `${field}.id`),
+    frame: validateTimelineFrame(marker.frame, `${field}.frame`, maximum),
+    ...(marker.timeMs === undefined ? {} : { timeMs: validateTimelineTime(marker.timeMs, `${field}.timeMs`) }),
+    name: validateName(marker.name),
+  };
+}
+
+function validateTimelineEvents(value: unknown, field: string, maximum: number): TimecodeSequence['events'] {
+  if (!Array.isArray(value) || value.length > 4_000) {
+    throw new ApiError(400, 'invalid_timecode_program', `${field} must contain no more than 4,000 timeline events.`, { field });
+  }
+  const seen = new Set<string>();
+  return value.map((entry, eventIndex) => {
+    const eventField = `${field}[${eventIndex}]`;
+    const event = asRecord(entry, eventField);
+    rejectUnknownKeys(event, ['id', 'frame', 'timeMs', 'type', 'cueId', 'stackId', 'chaseId', 'hitId', 'ids', 'state', 'label', 'durationMs']);
+    const id = validateTimelineId(event.id, `${eventField}.id`);
+    if (seen.has(id)) throw new ApiError(400, 'invalid_timecode_program', 'Timeline event IDs must be unique within each track.', { field });
+    seen.add(id);
+    const type = (event.type ?? 'cue') as TimecodeEventType;
+    if (!['cue', 'stack', 'chase', 'hit', 'blackout', 'flash', 'snapshot'].includes(type)) throw new ApiError(400, 'invalid_timecode_program', `${eventField}.type is unsupported.`, { field: `${eventField}.type` });
+    const eventTarget: Record<string, unknown> = {};
+    if (type === 'cue') eventTarget.cueId = validateSceneId(event.cueId);
+    if (type === 'stack') eventTarget.stackId = validateCueStackId(event.stackId);
+    if (type === 'chase') eventTarget.chaseId = validateTimelineId(event.chaseId, `${eventField}.chaseId`);
+    if (type === 'hit') eventTarget.hitId = validateTimelineId(event.hitId, `${eventField}.hitId`);
+    if (type === 'snapshot') {
+      const ids = validateSceneTargetIds(event.ids);
+      const state = validateLightPatch(event.state);
+      if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined) {
+        throw new ApiError(400, 'invalid_timecode_program', `${eventField}.state can only contain lighting output fields.`, { field: `${eventField}.state` });
+      }
+      eventTarget.ids = ids;
+      eventTarget.state = state;
+    } else if (event.ids !== undefined || event.state !== undefined) {
+      throw new ApiError(400, 'invalid_timecode_program', `${eventField}.ids and state are only valid for snapshot events.`, { field: eventField });
+    }
+    const frame = validateTimelineFrame(event.frame, `${eventField}.frame`, maximum);
+    return {
+      id,
+      frame,
+      ...(event.timeMs === undefined ? {} : { timeMs: validateTimelineTime(event.timeMs, `${eventField}.timeMs`) }),
+      type,
+      ...eventTarget,
+      ...(event.label === undefined ? {} : { label: validateText(event.label, `${eventField}.label`, 80) }),
+      ...(event.durationMs === undefined ? {} : { durationMs: validateBoundedNumber(event.durationMs, `${eventField}.durationMs`, 0, 86_400_000) }),
+    };
+  }).sort((left, right) => (left.timeMs ?? left.frame) - (right.timeMs ?? right.frame));
+}
+
+function validateSequence(value: unknown, field: string, maximum: number): TimecodeSequence {
+  const sequence = asRecord(value, field);
+  rejectUnknownKeys(sequence, ['id', 'name', 'sourceStartFrame', 'stackIds', 'triggerMode', 'loop', 'loopCount', 'endFrame', 'durationMs', 'markers', 'events']);
+  const id = validateTimelineId(sequence.id, `${field}.id`);
+  const name = validateName(sequence.name);
+  const sourceStartFrame = sequence.sourceStartFrame === undefined ? undefined : validateTimelineFrame(sequence.sourceStartFrame, `${field}.sourceStartFrame`, maximum);
+  let stackIds: string[] | undefined;
+  if (sequence.stackIds !== undefined) {
+    if (!Array.isArray(sequence.stackIds) || sequence.stackIds.length > 128) throw new ApiError(400, 'invalid_timecode_program', `${field}.stackIds must be a list of up to 128 cue stacks.`, { field: `${field}.stackIds` });
+    stackIds = sequence.stackIds.map((stackId) => validateCueStackId(stackId));
+    if (new Set(stackIds).size !== stackIds.length) throw new ApiError(400, 'invalid_timecode_program', `${field}.stackIds must be unique.`, { field: `${field}.stackIds` });
+  }
+  const triggerMode = sequence.triggerMode ?? 'manual';
+  if (triggerMode !== 'manual' && triggerMode !== 'automatic') throw new ApiError(400, 'invalid_timecode_program', `${field}.triggerMode must be manual or automatic.`, { field: `${field}.triggerMode` });
+  if (sequence.loop !== undefined && typeof sequence.loop !== 'boolean') throw new ApiError(400, 'invalid_timecode_program', `${field}.loop must be a boolean.`, { field: `${field}.loop` });
+  const loopCount = sequence.loopCount === undefined ? undefined : validateBoundedNumber(sequence.loopCount, `${field}.loopCount`, 0, 1_000);
+  if (loopCount !== undefined && !Number.isInteger(loopCount)) throw new ApiError(400, 'invalid_timecode_program', `${field}.loopCount must be a whole number.`, { field: `${field}.loopCount` });
+  const endFrame = sequence.endFrame === undefined ? undefined : validateTimelineFrame(sequence.endFrame, `${field}.endFrame`, maximum, true);
+  const durationMs = sequence.durationMs === undefined ? undefined : validateTimelineTime(sequence.durationMs, `${field}.durationMs`);
+  const events = validateTimelineEvents(sequence.events, `${field}.events`, maximum);
+  let markers: TimecodeMarker[] | undefined;
+  if (sequence.markers !== undefined) {
+    if (!Array.isArray(sequence.markers) || sequence.markers.length > 256) throw new ApiError(400, 'invalid_timecode_program', `${field}.markers must contain no more than 256 markers.`, { field: `${field}.markers` });
+    markers = sequence.markers.map((marker, index) => validateMarker(marker, `${field}.markers[${index}]`, maximum));
+    if (new Set(markers.map((marker) => marker.id)).size !== markers.length) throw new ApiError(400, 'invalid_timecode_program', `${field}.markers IDs must be unique.`, { field: `${field}.markers` });
+  }
+  return {
+    id,
+    name,
+    ...(sourceStartFrame === undefined ? {} : { sourceStartFrame }),
+    ...(stackIds === undefined ? {} : { stackIds }),
+    triggerMode,
+    ...(sequence.loop === undefined ? {} : { loop: sequence.loop }),
+    ...(loopCount === undefined ? {} : { loopCount }),
+    ...(endFrame === undefined ? {} : { endFrame }),
+    ...(durationMs === undefined ? {} : { durationMs }),
+    ...(markers === undefined ? {} : { markers }),
+    events,
+  };
+}
+
+function validateChaseResource(value: unknown, field: string): ChaseResource {
+  const chase = asRecord(value, field);
+  rejectUnknownKeys(chase, ['id', 'name', 'fixtureIds', 'fixtureGroupId', 'fixtureOrder', 'steps', 'direction', 'bpm', 'rateMultiplier', 'repetitions', 'infinite', 'width', 'phase', 'updatedAt']);
+  const id = validateTimelineId(chase.id, `${field}.id`);
+  const name = validateName(chase.name);
+  const fixtureIds = validateTargetIds(chase.fixtureIds);
+  let fixtureOrder: string[] | undefined;
+  if (chase.fixtureOrder !== undefined) {
+    if (!Array.isArray(chase.fixtureOrder) || chase.fixtureOrder.length > 512 || !chase.fixtureOrder.every((id) => typeof id === 'string')) throw new ApiError(400, 'invalid_timecode_program', `${field}.fixtureOrder must be a list of up to 512 fixture IDs.`, { field: `${field}.fixtureOrder` });
+    fixtureOrder = chase.fixtureOrder.map((id) => validateLightId(id as string));
+    if (new Set(fixtureOrder).size !== fixtureOrder.length) throw new ApiError(400, 'invalid_timecode_program', `${field}.fixtureOrder must not contain duplicates.`, { field: `${field}.fixtureOrder` });
+    if (fixtureIds !== 'all' && fixtureOrder.some((id) => !fixtureIds.includes(id))) throw new ApiError(400, 'invalid_timecode_program', `${field}.fixtureOrder must only contain fixtures in fixtureIds.`, { field: `${field}.fixtureOrder` });
+  }
+  const direction = chase.direction as ChaseDirection;
+  if (!['forward', 'reverse', 'bounce', 'random'].includes(direction)) throw new ApiError(400, 'invalid_timecode_program', `${field}.direction is unsupported.`, { field: `${field}.direction` });
+  if (!Array.isArray(chase.steps) || chase.steps.length < 1 || chase.steps.length > 256) throw new ApiError(400, 'invalid_timecode_program', `${field}.steps must contain 1–256 steps.`, { field: `${field}.steps` });
+  const steps = chase.steps.map((entry, index) => {
+    const stepField = `${field}.steps[${index}]`;
+    const step = asRecord(entry, stepField);
+    rejectUnknownKeys(step, ['id', 'state', 'durationMs', 'transitionMs']);
+    const state = validateLightPatch(step.state);
+    if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) throw new ApiError(400, 'invalid_timecode_program', `${stepField}.state can only include output fields.`, { field: `${stepField}.state` });
+    return {
+      id: validateTimelineId(step.id, `${stepField}.id`),
+      state,
+      ...(step.durationMs === undefined ? {} : { durationMs: validateBoundedNumber(step.durationMs, `${stepField}.durationMs`, 50, 60_000) }),
+      ...(step.transitionMs === undefined ? {} : { transitionMs: validateBoundedNumber(step.transitionMs, `${stepField}.transitionMs`, 0, 60_000) }),
+    };
+  });
+  const bpm = chase.bpm === undefined ? undefined : validateBoundedNumber(chase.bpm, `${field}.bpm`, 20, 300);
+  const rateMultiplier = chase.rateMultiplier === undefined ? 1 : validateBoundedNumber(chase.rateMultiplier, `${field}.rateMultiplier`, 0.1, 8);
+  const repetitions = chase.repetitions === undefined ? 1 : validateBoundedNumber(chase.repetitions, `${field}.repetitions`, 1, 1_000);
+  const width = chase.width === undefined ? 1 : validateBoundedNumber(chase.width, `${field}.width`, 1, 512);
+  const phase = chase.phase === undefined ? 0 : validateBoundedNumber(chase.phase, `${field}.phase`, 0, 1);
+  if (!Number.isInteger(repetitions) || !Number.isInteger(width)) throw new ApiError(400, 'invalid_timecode_program', `${field}.repetitions and width must be whole numbers.`, { field });
+  if (chase.infinite !== undefined && typeof chase.infinite !== 'boolean') throw new ApiError(400, 'invalid_timecode_program', `${field}.infinite must be a boolean.`, { field: `${field}.infinite` });
+  if (chase.fixtureGroupId !== undefined) validateTimelineId(chase.fixtureGroupId, `${field}.fixtureGroupId`);
+  return {
+    id,
+    name,
+    fixtureIds,
+    ...(chase.fixtureGroupId === undefined ? {} : { fixtureGroupId: chase.fixtureGroupId as string }),
+    ...(fixtureOrder === undefined ? {} : { fixtureOrder }),
+    steps,
+    direction,
+    ...(bpm === undefined ? {} : { bpm }),
+    rateMultiplier,
+    repetitions,
+    infinite: chase.infinite === true,
+    width,
+    phase,
+    updatedAt: typeof chase.updatedAt === 'string' ? chase.updatedAt : new Date().toISOString(),
+  };
+}
+
+function validateHitResource(value: unknown, field: string): HitResource {
+  const hit = asRecord(value, field);
+  rejectUnknownKeys(hit, ['id', 'name', 'stackId', 'sourceCueId', 'ids', 'state', 'durationMs', 'retriggerPolicy', 'shortcut', 'notes', 'updatedAt']);
+  const retriggerPolicy = hit.retriggerPolicy as HitRetriggerPolicy;
+  if (!['restart', 'ignore', 'queue', 'extend', 'overlap'].includes(retriggerPolicy)) throw new ApiError(400, 'invalid_timecode_program', `${field}.retriggerPolicy is unsupported.`, { field: `${field}.retriggerPolicy` });
+  const state = validateLightPatch(hit.state);
+  if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) throw new ApiError(400, 'invalid_timecode_program', `${field}.state can only include output fields.`, { field: `${field}.state` });
+  return {
+    id: validateTimelineId(hit.id, `${field}.id`),
+    name: validateName(hit.name),
+    ...(hit.stackId === undefined ? {} : { stackId: validateCueStackId(hit.stackId) }),
+    ...(hit.sourceCueId === undefined ? {} : { sourceCueId: validateSceneId(hit.sourceCueId) }),
+    ids: validateSceneTargetIds(hit.ids),
+    state,
+    durationMs: validateBoundedNumber(hit.durationMs, `${field}.durationMs`, 1, 300_000),
+    retriggerPolicy,
+    ...(hit.shortcut === undefined ? {} : { shortcut: validateText(hit.shortcut, `${field}.shortcut`, 32) }),
+    ...(hit.notes === undefined ? {} : { notes: validateText(hit.notes, `${field}.notes`, 2_000) }),
+    updatedAt: typeof hit.updatedAt === 'string' ? hit.updatedAt : new Date().toISOString(),
+  };
+}
+
+function validateMacroResource(value: unknown, field: string): MacroResource {
+  const macro = asRecord(value, field);
+  rejectUnknownKeys(macro, ['id', 'name', 'ids', 'state', 'shortcut', 'notes', 'updatedAt']);
+  const state = validateLightPatch(macro.state);
+  if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) {
+    throw new ApiError(400, 'invalid_timecode_program', `${field}.state can only contain lighting output fields.`, { field: `${field}.state` });
+  }
+  return {
+    id: validateTimelineId(macro.id, `${field}.id`),
+    name: validateName(macro.name),
+    ids: validateSceneTargetIds(macro.ids),
+    state,
+    ...(macro.shortcut === undefined ? {} : { shortcut: validateText(macro.shortcut, `${field}.shortcut`, 32) }),
+    ...(macro.notes === undefined ? {} : { notes: validateText(macro.notes, `${field}.notes`, 2_000) }),
+    updatedAt: typeof macro.updatedAt === 'string' ? macro.updatedAt : new Date().toISOString(),
+  };
 }
 
 export function validateTimecodeProgram(value: unknown): TimecodeProgram {
   const record = asRecord(value, 'The timecode program');
-  rejectUnknownKeys(record, ['frameRate', 'sequences', 'segments']);
+  rejectUnknownKeys(record, ['frameRate', 'sequences', 'segments', 'displayMode', 'snapMode', 'gridMs', 'bpm', 'beatsPerBar', 'seekBehavior', 'timecodeLossBehavior', 'timecodeOffsetFrames', 'autoStart', 'markers', 'templates', 'chases', 'hits', 'macros']);
   if (typeof record.frameRate !== 'string' || !TIMECODE_RATES.includes(record.frameRate as TimecodeRate)) {
-    throw new ApiError(400, 'invalid_timecode_program', 'frameRate must be 23.976, 24, 25, 29.97df, or 30.', { field: 'frameRate' });
+    throw new ApiError(400, 'invalid_timecode_program', 'frameRate must be 23.976, 24, 25, 29.97 drop-frame, 29.97 non-drop-frame, or 30.', { field: 'frameRate' });
   }
   const frameRate = record.frameRate as TimecodeRate;
   const maximum = timecodeDayFrames(frameRate);
-  if (!Array.isArray(record.sequences) || record.sequences.length > 128) {
-    throw new ApiError(400, 'invalid_timecode_program', 'sequences must contain no more than 128 timelines.', { field: 'sequences' });
-  }
-  if (!Array.isArray(record.segments) || record.segments.length > 256) {
-    throw new ApiError(400, 'invalid_timecode_program', 'segments must contain no more than 256 show placements.', { field: 'segments' });
-  }
-  const sequenceIds = new Set<string>();
-  const eventIds = new Set<string>();
-  const sequences = record.sequences.map((value, sequenceIndex) => {
-    const sequence = asRecord(value, `sequences[${sequenceIndex}]`);
-    rejectUnknownKeys(sequence, ['id', 'name', 'sourceStartFrame', 'events']);
-    const id = validateTimelineId(sequence.id, `sequences[${sequenceIndex}].id`);
-    if (sequenceIds.has(id)) throw new ApiError(400, 'invalid_timecode_program', 'Sequence IDs must be unique.', { field: 'sequences' });
-    sequenceIds.add(id);
-    const name = validateName(sequence.name);
-    const sourceStartFrame = sequence.sourceStartFrame === undefined
-      ? undefined
-      : validateTimelineFrame(sequence.sourceStartFrame, `sequences[${sequenceIndex}].sourceStartFrame`, maximum);
-    if (!Array.isArray(sequence.events) || sequence.events.length > 1_000) {
-      throw new ApiError(400, 'invalid_timecode_program', 'Each timeline can contain no more than 1,000 cue events.', { field: `sequences[${sequenceIndex}].events` });
-    }
-    const events = sequence.events.map((value, eventIndex) => {
-      const event = asRecord(value, `sequences[${sequenceIndex}].events[${eventIndex}]`);
-      rejectUnknownKeys(event, ['id', 'frame', 'cueId']);
-      const eventId = validateTimelineId(event.id, `sequences[${sequenceIndex}].events[${eventIndex}].id`);
-      if (eventIds.has(eventId)) throw new ApiError(400, 'invalid_timecode_program', 'Cue event IDs must be unique.', { field: 'sequences' });
-      eventIds.add(eventId);
-      return {
-        id: eventId,
-        frame: validateTimelineFrame(event.frame, `sequences[${sequenceIndex}].events[${eventIndex}].frame`, maximum),
-        cueId: validateSceneId(event.cueId),
-      };
-    }).sort((left, right) => left.frame - right.frame);
-    return { id, name, ...(sourceStartFrame === undefined ? {} : { sourceStartFrame }), events };
-  });
+  if (!Array.isArray(record.sequences) || record.sequences.length > 128) throw new ApiError(400, 'invalid_timecode_program', 'sequences must contain no more than 128 shows or cue-stack timelines.', { field: 'sequences' });
+  if (!Array.isArray(record.segments) || record.segments.length > 256) throw new ApiError(400, 'invalid_timecode_program', 'segments must contain no more than 256 master-timeline show placements.', { field: 'segments' });
+  const sequences = record.sequences.map((sequence, index) => validateSequence(sequence, `sequences[${index}]`, maximum));
+  if (new Set(sequences.map((sequence) => sequence.id)).size !== sequences.length) throw new ApiError(400, 'invalid_timecode_program', 'Show IDs must be unique.', { field: 'sequences' });
+  const sequenceIds = new Set(sequences.map((sequence) => sequence.id));
   const segmentIds = new Set<string>();
   const segments = record.segments.map((value, segmentIndex) => {
-    const segment = asRecord(value, `segments[${segmentIndex}]`);
-    rejectUnknownKeys(segment, ['id', 'sequenceId', 'startFrame']);
-    const id = validateTimelineId(segment.id, `segments[${segmentIndex}].id`);
+    const field = `segments[${segmentIndex}]`;
+    const segment = asRecord(value, field);
+    rejectUnknownKeys(segment, ['id', 'sequenceId', 'startFrame', 'startMs', 'endFrame', 'endMs', 'startMode', 'gapFrames', 'loopCount', 'triggerMode']);
+    const id = validateTimelineId(segment.id, `${field}.id`);
     if (segmentIds.has(id)) throw new ApiError(400, 'invalid_timecode_program', 'Show placement IDs must be unique.', { field: 'segments' });
     segmentIds.add(id);
-    const sequenceId = validateTimelineId(segment.sequenceId, `segments[${segmentIndex}].sequenceId`);
-    if (!sequenceIds.has(sequenceId)) throw new ApiError(400, 'invalid_timecode_program', 'Every show placement must reference an existing timeline.', { field: `segments[${segmentIndex}].sequenceId` });
-    return { id, sequenceId, startFrame: validateTimelineFrame(segment.startFrame, `segments[${segmentIndex}].startFrame`, maximum) };
-  }).sort((left, right) => left.startFrame - right.startFrame);
-  return { frameRate, sequences, segments };
+    const sequenceId = validateTimelineId(segment.sequenceId, `${field}.sequenceId`);
+    if (!sequenceIds.has(sequenceId)) throw new ApiError(400, 'invalid_timecode_program', 'Every show placement must reference an existing show timeline.', { field: `${field}.sequenceId` });
+    const startFrame = validateTimelineFrame(segment.startFrame, `${field}.startFrame`, maximum);
+    const startMs = segment.startMs === undefined ? undefined : validateTimelineTime(segment.startMs, `${field}.startMs`);
+    const endFrame = segment.endFrame === undefined ? undefined : validateTimelineFrame(segment.endFrame, `${field}.endFrame`, maximum, true);
+    const endMs = segment.endMs === undefined ? undefined : validateTimelineTime(segment.endMs, `${field}.endMs`);
+    if (endFrame !== undefined && endFrame < startFrame || endMs !== undefined && startMs !== undefined && endMs < startMs) throw new ApiError(400, 'invalid_timecode_program', `${field}.end must follow its start.`, { field });
+    const startMode = segment.startMode ?? 'absolute';
+    if (startMode !== 'absolute' && startMode !== 'after-previous') throw new ApiError(400, 'invalid_timecode_program', `${field}.startMode must be absolute or after-previous.`, { field: `${field}.startMode` });
+    const triggerMode = segment.triggerMode ?? 'automatic';
+    if (triggerMode !== 'manual' && triggerMode !== 'automatic') throw new ApiError(400, 'invalid_timecode_program', `${field}.triggerMode must be manual or automatic.`, { field: `${field}.triggerMode` });
+    const gapFrames = segment.gapFrames === undefined ? undefined : validateTimelineFrame(segment.gapFrames, `${field}.gapFrames`, maximum, true);
+    const loopCount = segment.loopCount === undefined ? undefined : validateBoundedNumber(segment.loopCount, `${field}.loopCount`, 0, 1_000);
+    if (loopCount !== undefined && !Number.isInteger(loopCount)) throw new ApiError(400, 'invalid_timecode_program', `${field}.loopCount must be a whole number.`, { field: `${field}.loopCount` });
+    return { id, sequenceId, startFrame, ...(startMs === undefined ? {} : { startMs }), ...(endFrame === undefined ? {} : { endFrame }), ...(endMs === undefined ? {} : { endMs }), startMode, ...(gapFrames === undefined ? {} : { gapFrames }), ...(loopCount === undefined ? {} : { loopCount }), triggerMode } satisfies TimecodeSegment;
+  }).sort((left, right) => (left.startMs ?? left.startFrame) - (right.startMs ?? right.startFrame));
+
+  const displayMode = (record.displayMode ?? 'timecode') as TimelineDisplayMode;
+  if (!['timecode', 'minutes-seconds', 'milliseconds', 'bars-beats', 'beat-relative'].includes(displayMode)) throw new ApiError(400, 'invalid_timecode_program', 'displayMode is unsupported.', { field: 'displayMode' });
+  const snapMode = (record.snapMode ?? 'off') as TimelineSnapMode;
+  if (!['off', 'grid', 'frame', 'beat', 'bar', 'marker'].includes(snapMode)) throw new ApiError(400, 'invalid_timecode_program', 'snapMode is unsupported.', { field: 'snapMode' });
+  const gridMs = record.gridMs === undefined ? 100 : validateBoundedNumber(record.gridMs, 'gridMs', 1, 60_000);
+  const bpm = record.bpm === undefined ? 120 : validateBoundedNumber(record.bpm, 'bpm', 20, 300);
+  const beatsPerBar = record.beatsPerBar === undefined ? 4 : validateBoundedNumber(record.beatsPerBar, 'beatsPerBar', 1, 16);
+  if (!Number.isInteger(beatsPerBar)) throw new ApiError(400, 'invalid_timecode_program', 'beatsPerBar must be a whole number from 1 to 16.', { field: 'beatsPerBar' });
+  const seekBehavior = (record.seekBehavior ?? 'reconstruct-state') as SeekBehavior;
+  if (!['catch-up', 'position-only', 'reconstruct-state', 'restart-show'].includes(seekBehavior)) throw new ApiError(400, 'invalid_timecode_program', 'seekBehavior is unsupported.', { field: 'seekBehavior' });
+  const timecodeLossBehavior = (record.timecodeLossBehavior ?? 'hold') as TimecodeLossBehavior;
+  if (!['hold', 'stop', 'blackout', 'reconstruct-state'].includes(timecodeLossBehavior)) throw new ApiError(400, 'invalid_timecode_program', 'timecodeLossBehavior is unsupported.', { field: 'timecodeLossBehavior' });
+  const timecodeOffsetFrames = record.timecodeOffsetFrames === undefined ? 0 : Number(record.timecodeOffsetFrames);
+  if (!Number.isFinite(timecodeOffsetFrames) || Math.abs(timecodeOffsetFrames) > maximum) throw new ApiError(400, 'invalid_timecode_program', 'timecodeOffsetFrames must be within one timecode day.', { field: 'timecodeOffsetFrames' });
+  if (record.autoStart !== undefined && typeof record.autoStart !== 'boolean') throw new ApiError(400, 'invalid_timecode_program', 'autoStart must be a boolean.', { field: 'autoStart' });
+  const markers = record.markers === undefined ? [] : (() => {
+    if (!Array.isArray(record.markers) || record.markers.length > 512) throw new ApiError(400, 'invalid_timecode_program', 'markers must contain no more than 512 project markers.', { field: 'markers' });
+    const result = record.markers.map((marker, index) => validateMarker(marker, `markers[${index}]`, maximum));
+    if (new Set(result.map((marker) => marker.id)).size !== result.length) throw new ApiError(400, 'invalid_timecode_program', 'Project marker IDs must be unique.', { field: 'markers' });
+    return result;
+  })();
+  const templates = record.templates === undefined ? [] : (() => {
+    if (!Array.isArray(record.templates) || record.templates.length > 128) throw new ApiError(400, 'invalid_timecode_program', 'templates must contain no more than 128 saved shows.', { field: 'templates' });
+    const result = record.templates.map((template, index) => validateSequence(template, `templates[${index}]`, maximum));
+    if (new Set(result.map((template) => template.id)).size !== result.length) throw new ApiError(400, 'invalid_timecode_program', 'Show template IDs must be unique.', { field: 'templates' });
+    return result;
+  })();
+  const chases = record.chases === undefined ? [] : (() => {
+    if (!Array.isArray(record.chases) || record.chases.length > 256) throw new ApiError(400, 'invalid_timecode_program', 'chases must contain no more than 256 programs.', { field: 'chases' });
+    const result = record.chases.map((chase, index) => validateChaseResource(chase, `chases[${index}]`));
+    if (new Set(result.map((chase) => chase.id)).size !== result.length) throw new ApiError(400, 'invalid_timecode_program', 'Chase IDs must be unique.', { field: 'chases' });
+    return result;
+  })();
+  const hits = record.hits === undefined ? [] : (() => {
+    if (!Array.isArray(record.hits) || record.hits.length > 512) throw new ApiError(400, 'invalid_timecode_program', 'hits must contain no more than 512 one-shot effects.', { field: 'hits' });
+    const result = record.hits.map((hit, index) => validateHitResource(hit, `hits[${index}]`));
+    if (new Set(result.map((hit) => hit.id)).size !== result.length) throw new ApiError(400, 'invalid_timecode_program', 'Hit IDs must be unique.', { field: 'hits' });
+    return result;
+  })();
+  const macros = record.macros === undefined ? [] : (() => {
+    if (!Array.isArray(record.macros) || record.macros.length > 512) throw new ApiError(400, 'invalid_timecode_program', 'macros must contain no more than 512 reusable actions.', { field: 'macros' });
+    const result = record.macros.map((macro, index) => validateMacroResource(macro, `macros[${index}]`));
+    if (new Set(result.map((macro) => macro.id)).size !== result.length) throw new ApiError(400, 'invalid_timecode_program', 'Macro IDs must be unique.', { field: 'macros' });
+    return result;
+  })();
+
+  return { frameRate, sequences, segments, displayMode, snapMode, gridMs, bpm, beatsPerBar, seekBehavior, timecodeLossBehavior, timecodeOffsetFrames, autoStart: record.autoStart === true, markers, templates, chases, hits, macros };
 }

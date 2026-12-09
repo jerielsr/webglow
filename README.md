@@ -1,6 +1,6 @@
 # WebGlow
 
-WebGlow turns a phone, tablet, or any modern browser into an API-controlled light display, and can also bring physical WLED and uDMX DMX fixtures into the same fixture sheet. Its password-protected portal is a console-style programmer with fixture selection, touch-first masters, faders, fades, patterns, chases, cue recording, and playback, while the REST API remains available for Home Assistant and other automation. Updates reach open displays live over WebSocket and survive container restarts.
+WebGlow turns a phone, tablet, or any modern browser into an API-controlled light display, and can also bring physical WLED and uDMX DMX fixtures into the same fixture sheet. Its password-protected portal is a console-style programmer with fixture selection, saved fixture groups, touch-first masters, faders, fades, patterns, chases, editable cues, reusable show hits, and timecode playback, while the REST API remains available for Home Assistant and other automation. Audience guest cues can be prepared before people join and scaled as displays connect. Updates reach open displays live over WebSocket and survive container restarts.
 
 This is the first service layer for a future Home Assistant integration/add-on, Bitfocus Companion module, and Art-Net adapter. Those integrations are not included yet.
 
@@ -22,17 +22,23 @@ npm run desktop:mac
 
 The DMG is written to `release/`. Architecture-specific builds are also available with `npm run desktop:mac:x64` and `npm run desktop:mac:arm64`. Building the macOS package should be done on macOS. To run the desktop app from the checkout during development, use `npm run desktop:dev`.
 
-On first launch, create the portal account in the app window. The selected microphone is used locally for timecode only; audio is not sent to guest display devices. Go to **Settings → SMPTE / LTC input**, choose a Mac microphone or connected audio interface, choose a frame rate, and start the monitor. macOS will ask for microphone permission. Feed LTC audio into that input, wait for the lock indicator, then arm LTC in **Control → Timecode show**. Frame rates are 23.976, 24, 25, 29.97 drop-frame, and 30 fps. Cue timelines can be prepared manually or captured from the live clock, then placed on the project/show timecode. **Play test** uses the same placed timeline without requiring an LTC source. Cue triggers are initiated when the corresponding frame is received; actual light output still depends on the Mac, network, and display/WLED response time.
+On first launch, create the portal account in the app window. The selected microphone is used locally for timecode only; audio is not sent to guest display devices. Go to **Settings → SMPTE / LTC input**, choose a Mac microphone or connected audio interface, choose a frame rate, and start the monitor. macOS will ask for microphone permission. Feed LTC audio into that input, wait for the lock indicator, then arm LTC in **Control → Timecode show**. Frame rates are 23.976, 24, 25, 29.97 drop-frame, 29.97 non-drop-frame, and 30 fps. Cue timelines can be prepared manually or captured from the live clock, then placed on the project/show timecode. **Play test** uses the same placed timeline without requiring an LTC source. Cue triggers are initiated when the corresponding frame is received; actual light output still depends on the Mac, network, and display/WLED response time.
 
 For DMX, connect the uDMX USB adapter to the Mac running WebGlow. Check detection in **Settings → DMX**, then create and patch fixtures in **Setup** using a profile and a non-overlapping address. The built-in Stairville LED PAR 64 profile is five channels in the requested order: Operation Mode, Red, Green, Blue, Speed. WebGlow also lets you build custom profiles and define operation-mode values from the fixture's manual.
 
 The timecode workflow separates per-song cue timelines from the project/show timeline that places them, a structure also discussed in [FreeShow's timecode feature request](https://github.com/ChurchApps/FreeShow/issues/1877). The universal target is provided by Electron Builder's [macOS architecture support](https://www.electron.build/docs/architecture/).
 
+In **Control → Song timeline**, create or select a show, then start its song clock to timestamp manual lighting triggers and live programmer changes from zero without an LTC source. Use **Replace & record section** to punch in a selected time range while preserving the rest of the song. Each cue stack also has its own record/play clock; it can record cue GO, chase, hit, macro, flash, blackout, and programmer snapshot events. Stack timelines can loop, follow another stack, and be placed on a show timeline so their events follow the master timecode clock.
+
+Drag saved cues, cue stacks, chases, hits, or macros onto a show track. Drag markers to move or resize events, Shift-click or Command/Ctrl-click to select several, and use Copy, Paste at position, Duplicate, quantise, ripple editing, or proportional time stretching. The display can switch between SMPTE, minutes and seconds, milliseconds, bars and beats, or beat-relative positions. Snapping supports frames, a millisecond grid, beats, bars, and markers. Recorded programmer snapshots preserve the target fixtures and output state, so colour and intensity moves can be edited as timeline events.
+
+Shows can be renamed, duplicated, looped, triggered manually or automatically, saved as templates, and placed more than once on the master project timeline. Dragging a show changes its project placement while keeping its internal cue positions relative to its own zero. The project timeline can overlap shows, add gaps, expand a show's internal events, and scrub its playhead. LTC settings include input offset, auto-arm, signal-loss behavior, and seek behavior; **Reconstruct state** reapplies the look expected at the new position after seeking. Chases have editable steps and live transport controls, while hits support restart, ignore, queue, extend, and overlap retrigger policies.
+
 ## Showfiles
 
 Use **Settings → Showfile** to export the current cues and cue stacks, timecode timelines, configured fixtures and their current output, custom DMX fixture profiles, plus audience-section and fixture-sheet ordering. The optional media checkbox embeds media currently referenced by fixture states or cues into the same `.wgshow` file (up to 200 MB total), so the file can be moved to another WebGlow install without a separate media folder.
 
-Loading a showfile replaces configured fixtures, cues/stacks, timecode timelines, and the included section/order preferences. QR-registered guest lights, portal account credentials, server/API settings, and unrelated media-library assets are preserved. WLED fixtures from the imported show may receive the saved output state. The authenticated API is `GET /api/v1/showfile?includeMedia=true` to export with referenced media, and `PUT /api/v1/showfile` to load a showfile.
+Loading a showfile replaces configured fixtures, cues/stacks, timecode timelines, and the included section/order preferences. QR-registered guest lights, saved fixture groups, portal account credentials, server/API settings, and unrelated media-library assets are preserved. WLED fixtures from the imported show may receive the saved output state. The authenticated API is `GET /api/v1/showfile?includeMedia=true` to export with referenced media, and `PUT /api/v1/showfile` to load a showfile.
 
 ## Docker deployment
 
@@ -261,9 +267,9 @@ Display pages request the browser Screen Wake Lock automatically where available
 
 Guest registration is closed by default and is rate-limited to 12 registrations per source network every 10 minutes. Close it once everyone has joined. The **Masters** panel shows registered and active guest counts, active guest WebSocket connections, WebSocket data sent to guest displays, and the persisted state footprint for guest fixtures. This makes it practical to watch audience participation without exposing the portal login or API bearer token.
 
-In **Settings**, command-history retention can be set to all, one year, one month, one week, or one day; shortening retention permanently removes older entries, and the panel reports its on-disk footprint. The command line's **History** control opens the retained operator log in pages. Optional guest cleanup removes QR-created fixtures after their display has been absent for the selected inactivity period.
+In **Settings**, command-history retention can be set to all, one year, one month, one week, or one day; shortening retention permanently removes older entries, and the panel reports its on-disk footprint. The command line's **History** control opens the retained operator log in pages. Optional guest cleanup removes QR-created fixtures after their display has been absent for the selected inactivity period. In Program, save selected fixtures as named groups for repeatable selection and quick group on/off. Cue targets can be set to **Audience guests · now & future**, so audience looks can be recorded before anyone joins. Turn on effect scaling to redistribute a running effect as guests join or leave.
 
-The **Display media library** accepts JPEG, PNG, WebP, GIF, MP4, and WebM uploads up to 40 MB. Images, animated GIFs, and muted/looping videos are hosted in the persistent `DATA_DIR/media` folder and loaded by browser displays from their WebGlow URL. Video supports HTTP byte ranges and long-lived browser caching; the image/video bytes are not sent inside lighting WebSocket messages. To keep audience Wi‑Fi responsive, use short, low-resolution clips. When recording cues, choose **All current & future** to make a cue dynamically follow the fixture count; **Auto-scale effect** recalculates phase offsets whenever that active cue is run or the fixture roster changes.
+The **Display media library** accepts JPEG, PNG, WebP, GIF, MP4, and WebM uploads up to 40 MB. Images, animated GIFs, and muted/looping videos are hosted in the persistent `DATA_DIR/media` folder and loaded by browser displays from their WebGlow URL. Video supports HTTP byte ranges and long-lived browser caching; the image/video bytes are not sent inside lighting WebSocket messages. To keep audience Wi‑Fi responsive, use short, low-resolution clips. Record an audience-only cue with **Audience guests · now & future** to pre-program devices that have not joined yet. Choose **All fixtures · now & future** when the cue should include venue fixtures as well. **Scale effects as fixtures join** recalculates phase offsets whenever the active cue is run or the applicable fixture roster changes. Use **Load** on a cue row to put its saved values into the programmer without changing live output, then edit and choose **Update**.
 
 ## Control it
 
@@ -332,13 +338,22 @@ All successful light resources have this shape:
 | `POST` | `/api/v1/lights/:id/wled/refresh` | Pull the current state from a WLED fixture. |
 | `POST` | `/api/v1/lights/batch` | Apply one output-state patch to all or selected lights. |
 | `POST` | `/api/v1/lights/chase` | Create a phase-spaced chase across all or selected lights. |
+| `GET` / `POST` | `/api/v1/fixture-groups` | List or save named groups of fixture IDs. |
+| `PATCH` / `DELETE` | `/api/v1/fixture-groups/:groupId` | Rename/replace members or delete a saved fixture group. |
+| `POST` | `/api/v1/fixture-groups/:groupId/go` | Apply an output patch to a saved group, such as `{ "state": { "on": false } }`. |
 | `GET` | `/api/v1/scenes` | List recorded console cues. |
 | `POST` | `/api/v1/scenes` | Record a cue with a number, target fixtures, and output state. |
+| `PATCH` | `/api/v1/scenes/:sceneId` | Update an existing cue's name, targets, look, or scaling settings. |
 | `POST` | `/api/v1/scenes/:sceneId/go` | Run a recorded cue. |
 | `DELETE` | `/api/v1/scenes/:sceneId` | Delete a recorded cue. |
+| `GET` / `PUT` | `/api/v1/timecode/program` | Read or replace song timelines and their placements on the project timecode. |
+| `POST` | `/api/v1/cue-stacks` | Create a cue stack. |
+| `PATCH` / `DELETE` | `/api/v1/cue-stacks/:stackId` | Rename or delete an empty cue stack. |
+| `PUT` | `/api/v1/cue-stacks/order` | Reorder cue stacks. |
+| `PUT` | `/api/v1/cue-stacks/:stackId/cues/order` | Reorder cues in a stack. |
 | `GET` | `/api/v1/metrics` | Process, host, and WebGlow traffic snapshot. |
 | `GET` | `/api/v1/history` | History count/storage summary; add `?includeEvents=true&offset=0` to fetch up to 200 newest-first entries per page. |
-| `GET` / `PATCH` | `/api/v1/settings` | Read or set the public application URL used in display links. |
+| `GET` / `PATCH` | `/api/v1/settings` | Read or update application URL, audience, fixture ordering, and related settings. |
 | `GET` / `PATCH` | `/api/v1/tunnel` | Read Cloudflare Tunnel status or update its saved token, hostname, and startup preference (token is never returned). |
 | `POST` | `/api/v1/tunnel/start` | Start the configured `cloudflared` connector. |
 | `POST` | `/api/v1/tunnel/stop` | Stop the running connector. |
@@ -353,7 +368,62 @@ All successful light resources have this shape:
 | `GET` | `/display/:id` | Full-screen browser renderer for that light. |
 | `GET` | `/api/v1/ws?role=display&lightId=:id` | Display-only live state stream. |
 
-For multi-light automation, `POST /api/v1/lights/batch` accepts `{ "ids": "all" | ["id"], "state": { ...patch } }`. `POST /api/v1/lights/chase` accepts `ids`, `speed`, `fadeMs`, optional `color`, and optional `on`; it assigns evenly spaced phase offsets. A console cue is recorded through `POST /api/v1/scenes` with an `id` such as `1` or `12.5`, a target `ids` value, and an output `state`. Set `ids` to `all` for a dynamic cue that includes fixtures joining later; optional `scaleEffect: true` redistributes effect phase offsets when the cue runs and as the fixture roster changes.
+### Program, update, and trigger cues over HTTP
+
+All management endpoints below require the portal session or the configured Bearer token. The examples use `localhost`; replace it with the WebGlow host when calling from another machine.
+
+Save a group once, using fixture IDs returned by `GET /api/v1/lights`:
+
+```sh
+curl --request POST http://localhost:1828/api/v1/fixture-groups \
+  --header 'Authorization: Bearer replace-with-a-long-random-token' \
+  --header 'Content-Type: application/json' \
+  --data '{"name":"Stage wash","fixtureIds":["front-left","front-right"]}'
+```
+
+The response contains the group's generated `id`. Reuse it to turn the group on or off while retaining each fixture's colour, brightness, and effect. `fadeMs` is optional:
+
+```sh
+curl --request POST http://localhost:1828/api/v1/fixture-groups/group-a1b2c3d4/go \
+  --header 'Authorization: Bearer replace-with-a-long-random-token' \
+  --header 'Content-Type: application/json' \
+  --data '{"state":{"on":false,"fadeMs":500}}'
+```
+
+Record a reusable cue. A short one-shot look can be treated as a **hit**. Use `ids: "guests"` for all audience displays, including people who join later, or `ids: "all"` for configured fixtures and guests:
+
+```sh
+curl --request POST http://localhost:1828/api/v1/scenes \
+  --header 'Authorization: Bearer replace-with-a-long-random-token' \
+  --header 'Content-Type: application/json' \
+  --data '{"id":"40","name":"Hit · blue flash","ids":"guests","scaleEffect":true,"effectDirection":"forward","state":{"on":true,"brightness":100,"color":"#168BFF","pattern":"pulse","speed":80,"fadeMs":100}}'
+```
+
+The cue number is its stable ID. Trigger it whenever needed with `POST /api/v1/scenes/40/go`; the response includes affected lights and their count. The same endpoint works from an HTTP controller, Companion button, or other show-control software.
+
+Update an existing cue with `PATCH`. Omitted fields keep their saved values:
+
+```sh
+curl --request PATCH http://localhost:1828/api/v1/scenes/40 \
+  --header 'Authorization: Bearer replace-with-a-long-random-token' \
+  --header 'Content-Type: application/json' \
+  --data '{"name":"Hit · blue and white","state":{"color":"#FFFFFF","brightness":90,"fadeMs":0}}'
+```
+
+In Program, **Load** puts a cue into the programmer without changing live output; adjust the look and choose **Update** to save it. A running guest-targeted cue with `scaleEffect: true` is reapplied with new phase spacing as audience displays join or leave.
+
+Place a reusable hit several times in a song by adding multiple timeline events that reference the same cue ID. `frame` is an integer frame count at the selected rate; this example repeats Cue 40 at 5 and 10 seconds at 25 fps:
+
+```sh
+curl --request PUT http://localhost:1828/api/v1/timecode/program \
+  --header 'Authorization: Bearer replace-with-a-long-random-token' \
+  --header 'Content-Type: application/json' \
+  --data '{"frameRate":"25","sequences":[{"id":"opening","name":"Opening","events":[{"id":"hit-one","frame":125,"cueId":"40"},{"id":"hit-two","frame":250,"cueId":"40"}]}],"segments":[]}'
+```
+
+`PUT /api/v1/timecode/program` replaces the full timecode program, so include all existing sequences and show placements when updating it. Once saved, arm LTC or use **Play test** in WebGlow to run the timeline.
+
+For direct batch output, `POST /api/v1/lights/batch` accepts `{ "ids": "all" | ["id"], "state": { ...patch } }`. `POST /api/v1/lights/chase` accepts `ids`, `speed`, `fadeMs`, optional `color`, and optional `on`; it assigns evenly spaced phase offsets. A cue target may be `"all"`, `"guests"`, or an explicit fixture-ID array. Set `scaleEffect: true` on dynamic `all` or `guests` cues to recalculate phase offsets when the cue runs and as the applicable fixture roster changes.
 
 WLED fixtures accept the same output patches as displays. WebGlow translates brightness from 0–100 to WLED's 0–255 range, fade time to WLED transition units, colour to the configured segment, and semantic patterns to effect IDs discovered from that fixture. If an installed WLED build does not expose an equivalent effect, WebGlow still applies power, brightness, colour, speed, and fade without changing its active effect.
 

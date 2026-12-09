@@ -3,6 +3,7 @@ const RATE_INFO = Object.freeze({
   "24": { nominal: 24, actual: 24, drop: 0 },
   "25": { nominal: 25, actual: 25, drop: 0 },
   "29.97df": { nominal: 30, actual: 30_000 / 1_001, drop: 2 },
+  "29.97ndf": { nominal: 30, actual: 30_000 / 1_001, drop: 0 },
   "30": { nominal: 30, actual: 30, drop: 0 },
 });
 

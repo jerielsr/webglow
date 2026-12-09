@@ -144,9 +144,16 @@ function validateCue(value: unknown, now: string): SceneResource {
   return {
     id: input.id,
     name: input.name ?? `Cue ${input.id}`,
+    ...(input.label === undefined ? {} : { label: input.label }),
+    ...(input.notes === undefined ? {} : { notes: input.notes }),
     stackId: input.stackId ?? 'main',
     ids: input.ids,
     state: { ...input.state },
+    ...(input.attributeTimings === undefined ? {} : { attributeTimings: input.attributeTimings }),
+    ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
+    ...(input.fadeOutMs === undefined ? {} : { fadeOutMs: input.fadeOutMs }),
+    ...(input.followCueId === undefined ? {} : { followCueId: input.followCueId }),
+    ...(input.followDelayMs === undefined ? {} : { followDelayMs: input.followDelayMs }),
     ...(input.scaleEffect === undefined ? {} : { scaleEffect: input.scaleEffect }),
     ...(input.effectDirection === undefined ? {} : { effectDirection: input.effectDirection }),
     revision: 0,
@@ -190,12 +197,27 @@ export function validateShowfile(value: unknown): ImportedShowfile {
   }
   const stacks = record.cueStacks.map((value, index): CueStackResource => {
     const stack = asRecord(value, `cueStacks[${index}]`);
-    rejectKeys(stack, ['id', 'name', 'cueOrder'], `cueStacks[${index}]`);
+    rejectKeys(stack, ['id', 'name', 'cueOrder', 'timelineEvents', 'timelineDurationMs', 'loop', 'loopCount', 'followStackId'], `cueStacks[${index}]`);
     const id = validateCueStackId(stack.id);
     const name = validateName(stack.name);
     const cueOrder = stringArray(stack.cueOrder, `cueStacks[${index}].cueOrder`, 1_000).map(validateSceneId);
     if (new Set(cueOrder).size !== cueOrder.length) throw new ApiError(400, 'invalid_showfile', `cueStacks[${index}].cueOrder contains duplicates.`);
-    return { id, name, cueOrder, updatedAt: now };
+    const timelineEvents = stack.timelineEvents === undefined ? undefined : validateTimecodeProgram({
+      frameRate: '25',
+      sequences: [{ id: `stack-${index}`, name, events: stack.timelineEvents }],
+      segments: [],
+    }).sequences[0].events;
+    return {
+      id,
+      name,
+      cueOrder,
+      ...(timelineEvents === undefined ? {} : { timelineEvents }),
+      ...(stack.timelineDurationMs === undefined ? {} : { timelineDurationMs: Number(stack.timelineDurationMs) }),
+      ...(stack.loop === undefined ? {} : { loop: Boolean(stack.loop) }),
+      ...(stack.loopCount === undefined ? {} : { loopCount: Number(stack.loopCount) }),
+      ...(stack.followStackId === undefined ? {} : { followStackId: validateCueStackId(stack.followStackId) }),
+      updatedAt: now,
+    };
   });
   if (!stacks.some((stack) => stack.id === 'main')) stacks.unshift({ id: 'main', name: 'Main', cueOrder: [], updatedAt: now });
   if (new Set(stacks.map((stack) => stack.id)).size !== stacks.length || new Set(stacks.map((stack) => stack.name.toLocaleLowerCase())).size !== stacks.length) {
@@ -215,10 +237,27 @@ export function validateShowfile(value: unknown): ImportedShowfile {
   }
 
   const timecode = validateTimecodeProgram(record.timecode);
-  for (const sequence of timecode.sequences) {
-    if (sequence.events.some((event) => !sceneById.has(event.cueId))) {
-      throw new ApiError(400, 'invalid_showfile', `Timeline ${sequence.name} references a cue that is not in this showfile.`);
+  const availableChases = new Set((timecode.chases ?? []).map((chase) => chase.id));
+  const availableHits = new Set((timecode.hits ?? []).map((hit) => hit.id));
+  for (const sequence of [...timecode.sequences, ...(timecode.templates ?? [])]) {
+    if (sequence.events.some((event) => (event.type === undefined || event.type === 'cue') && (!event.cueId || !sceneById.has(event.cueId)))) {
+      throw new ApiError(400, 'invalid_showfile', `Timeline or template ${sequence.name} references a cue that is not in this showfile.`);
     }
+    if (sequence.events.some((event) => event.type === 'stack' && !stackById.has(event.stackId!))) throw new ApiError(400, 'invalid_showfile', `Timeline ${sequence.name} references a cue stack that is not in this showfile.`);
+    if (sequence.events.some((event) => event.type === 'chase' && !availableChases.has(event.chaseId!))) throw new ApiError(400, 'invalid_showfile', `Timeline ${sequence.name} references a chase that is not in this showfile.`);
+    if (sequence.events.some((event) => event.type === 'hit' && !availableHits.has(event.hitId!))) throw new ApiError(400, 'invalid_showfile', `Timeline ${sequence.name} references a one-shot effect that is not in this showfile.`);
+    if (sequence.stackIds?.some((stackId) => !stackById.has(stackId))) throw new ApiError(400, 'invalid_showfile', `Show ${sequence.name} references a cue stack that is not in this showfile.`);
+  }
+  for (const stack of stacks) {
+    for (const event of stack.timelineEvents ?? []) {
+      if ((event.type === undefined || event.type === 'cue') && (!event.cueId || !sceneById.has(event.cueId))) throw new ApiError(400, 'invalid_showfile', `Cue stack ${stack.name} references a missing cue.`);
+    }
+  }
+  for (const hit of timecode.hits ?? []) {
+    if (hit.stackId && !stackById.has(hit.stackId)) throw new ApiError(400, 'invalid_showfile', `Hit ${hit.name} references a cue stack that is not in this showfile.`);
+  }
+  for (const sequence of timecode.templates ?? []) {
+    if (sequence.events.some((event) => (event.type === undefined || event.type === 'cue') && (!event.cueId || !sceneById.has(event.cueId)))) throw new ApiError(400, 'invalid_showfile', `Template ${sequence.name} references a cue that is not in this showfile.`);
   }
 
   const rawSettings = asRecord(record.settings, 'settings');
@@ -279,6 +318,33 @@ export function validateShowfile(value: unknown): ImportedShowfile {
     media,
     dmxProfiles,
   };
+}
+
+/** Validate an individually portable show package using the full showfile validators. */
+export function validateShowPackage(value: unknown): ImportedShowfile {
+  const packageRecord = asRecord(value, 'Show package');
+  rejectKeys(packageRecord, ['format', 'version', 'exportedAt', 'cues', 'cueStacks', 'timecode'], 'Show package');
+  if (packageRecord.format !== 'webglow.show' || packageRecord.version !== 1) throw new ApiError(400, 'unsupported_show', 'This is not a supported WebGlow show package.');
+  const imported = validateShowfile({
+    format: SHOWFILE_FORMAT,
+    version: 1,
+    exportedAt: packageRecord.exportedAt,
+    fixtures: [],
+    dmxProfiles: [],
+    cues: packageRecord.cues,
+    cueStacks: packageRecord.cueStacks,
+    timecode: packageRecord.timecode,
+    settings: {
+      seatSections: ['Left', 'Center', 'Right'],
+      virtualSubsectionsEnabled: false,
+      virtualSubsectionsCount: 3,
+      fixtureSortMode: 'id',
+      fixtureOrder: [],
+    },
+  });
+  if (imported.timecode.sequences.length !== 1) throw new ApiError(400, 'invalid_show', 'An individual show package must contain exactly one show timeline.');
+  if (imported.timecode.segments.some((segment) => segment.sequenceId !== imported.timecode.sequences[0].id)) throw new ApiError(400, 'invalid_show', 'Show placements must belong to the exported show.');
+  return imported;
 }
 
 export function mediaContentType(id: string): string | undefined {
