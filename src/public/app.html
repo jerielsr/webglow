@@ -58,17 +58,18 @@
               <span id="fixture-count" class="console-count">0 fixtures</span>
             </div>
             <p id="fixture-sort-hint" class="fixture-sort-hint">Order is controlled in Settings.</p>
-            <div class="fixture-group-console" aria-label="Saved fixture groups">
+            <div class="fixture-group-console" aria-label="Fixture group pool">
+              <div class="fixture-group-pool-heading"><div><strong>Group pool</strong><span>Click a group to select its fixtures</span></div><span id="fixture-group-summary" class="fixture-group-summary">No groups stored</span></div>
+              <div id="fixture-group-pool" class="fixture-group-pool" role="group" aria-label="Saved fixture groups"></div>
+              <p id="fixture-group-empty" class="fixture-group-empty" hidden>Store a group from the current fixture selection to add it here.</p>
               <div class="fixture-group-controls">
-                <label>Fixture group<select id="fixture-group-select"><option value="">No saved groups</option></select></label>
-                <button id="select-fixture-group" class="console-button subtle-button" type="button">Select group</button>
-                <button id="fixture-group-on" class="console-button go-button" type="button">Group on</button>
-                <button id="fixture-group-off" class="console-button danger-button" type="button">Group off</button>
+                <button id="fixture-group-on" class="console-button go-button" type="button" disabled>Group on</button>
+                <button id="fixture-group-off" class="console-button danger-button" type="button" disabled>Group off</button>
               </div>
               <details class="fixture-group-editor">
-                <summary>Save or edit groups</summary>
-                <div class="fixture-group-editor-tools"><label>Group name<input id="fixture-group-name" maxlength="80" placeholder="Stage wash" /></label><button id="save-fixture-group" class="console-button subtle-button" type="button">Save selected</button><button id="update-fixture-group" class="console-button subtle-button" type="button">Replace members</button><button id="delete-fixture-group" class="console-button danger-button" type="button">Delete group</button></div>
-                <p>Select fixtures in the sheet, then save them as a reusable group. Group on/off keeps the current look and only changes output.</p>
+                <summary>Store or edit groups</summary>
+                <div class="fixture-group-editor-tools"><label>Group name<input id="fixture-group-name" maxlength="80" placeholder="Stage wash" /></label><button id="save-fixture-group" class="console-button subtle-button" type="button">Store new group</button><button id="update-fixture-group" class="console-button subtle-button" type="button" disabled>Replace members</button><button id="rename-fixture-group" class="console-button subtle-button" type="button" disabled>Rename group</button><button id="delete-fixture-group" class="console-button danger-button" type="button" disabled>Delete group</button></div>
+                <p>Store the current fixture selection as a new group, or select a pool tile to rename it, replace its members, or delete it. Group on/off preserves the current look.</p>
               </details>
             </div>
             <div id="fixture-grid" class="fixture-grid" aria-live="polite"></div>
@@ -97,7 +98,27 @@
                 <output id="program-speed-output">50%</output>
               </label>
               <div class="colour-and-chase">
-                <label class="console-field colour-field"><span>Colour</span><input id="program-colour" type="color" value="#2EA8FF" /></label>
+                <div class="program-color-picker" aria-label="Programmer colour picker">
+                  <div class="program-color-picker-heading">
+                    <label class="program-color-swatch"><span>Colour</span><input id="program-colour" type="color" value="#2EA8FF" /></label>
+                    <span id="program-color-preview" class="program-color-preview" aria-hidden="true"></span>
+                    <output id="program-color-hex" class="program-color-hex" aria-live="polite">#2EA8FF</output>
+                    <div class="program-color-model" role="group" aria-label="Colour model">
+                      <button class="active" type="button" data-color-mode="rgb" aria-pressed="true">RGB</button>
+                      <button type="button" data-color-mode="hsi" aria-pressed="false">HSI</button>
+                    </div>
+                  </div>
+                  <div id="program-color-rgb" class="program-color-controls" data-color-controls="rgb">
+                    <label class="program-color-channel"><span><b>R</b><small>Red</small></span><input type="range" min="0" max="255" step="1" value="46" data-color-channel="red" aria-label="Red channel slider" /><input type="number" min="0" max="255" step="1" value="46" data-color-channel="red" aria-label="Red channel value" /></label>
+                    <label class="program-color-channel"><span><b>G</b><small>Green</small></span><input type="range" min="0" max="255" step="1" value="168" data-color-channel="green" aria-label="Green channel slider" /><input type="number" min="0" max="255" step="1" value="168" data-color-channel="green" aria-label="Green channel value" /></label>
+                    <label class="program-color-channel"><span><b>B</b><small>Blue</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel value" /></label>
+                  </div>
+                  <div id="program-color-hsi" class="program-color-controls" data-color-controls="hsi" hidden>
+                    <label class="program-color-channel"><span><b>H</b><small>Hue · °</small></span><input class="program-color-hue" type="range" min="0" max="359" step="1" value="203" data-color-channel="hue" aria-label="Hue slider" /><input type="number" min="0" max="359" step="1" value="203" data-color-channel="hue" aria-label="Hue in degrees" /></label>
+                    <label class="program-color-channel"><span><b>S</b><small>Saturation</small></span><input type="range" min="0" max="100" step="1" value="71" data-color-channel="saturation" aria-label="Saturation slider" /><input type="number" min="0" max="100" step="1" value="71" data-color-channel="saturation" aria-label="Saturation percentage" /></label>
+                    <label class="program-color-channel"><span><b>I</b><small>Intensity</small></span><input type="range" min="0" max="100" step="1" value="61" data-color-channel="intensity" aria-label="Intensity slider" /><input type="number" min="0" max="100" step="1" value="61" data-color-channel="intensity" aria-label="Intensity percentage" /></label>
+                  </div>
+                </div>
                 <button id="multi-chase-toggle" class="multi-chase-trigger" type="button" aria-pressed="false" title="Add colours to a chase"><span aria-hidden="true">＋</span><span>Add colours</span></button>
               </div>
               <div id="multi-chase-options" class="multi-chase-options" hidden>
@@ -210,7 +231,7 @@
             <div class="cue-stack-tools"><label>New stack / rename<input id="cue-stack-name" maxlength="80" placeholder="Song name" /></label><button id="cue-stack-earlier" class="console-button subtle-button" type="button" title="Move stack earlier">← Stack</button><button id="cue-stack-later" class="console-button subtle-button" type="button" title="Move stack later">Stack →</button><button id="create-cue-stack" class="console-button subtle-button" type="button">Create stack</button><button id="rename-cue-stack" class="console-button subtle-button" type="button">Rename active</button><button id="delete-cue-stack" class="console-button danger-button" type="button">Delete empty</button></div>
           </div>
           <div class="cue-edit-toolbar"><span id="cue-selection-count" class="timecode-active-sequence">No cues selected</span><button id="cue-copy-selected" class="console-button subtle-button" type="button" disabled>Copy</button><button id="cue-paste-selected" class="console-button subtle-button" type="button" disabled>Paste into stack</button><button id="cue-duplicate-selected" class="console-button subtle-button" type="button" disabled>Duplicate</button><label>Move to stack<select id="cue-move-target"></select></label><button id="cue-move-selected" class="console-button subtle-button" type="button" disabled>Move selected</button></div>
-          <div class="cue-table-head" aria-hidden="true"><span>Cue</span><span>Name</span><span>Fixtures</span><span>Fade</span><span>Playback</span></div>
+          <div class="cue-table-head" aria-hidden="true"><span>Cue</span><span>Name</span><span>Fixtures</span><span>Fade (s)</span><span>Playback</span></div>
           <div id="cue-list" class="cue-list"></div>
           <p id="cue-empty" class="console-empty">Record the current programmer values as Cue 1.</p>
           <div class="cue-stack-timeline-panel">
@@ -493,10 +514,48 @@
               <button class="console-button subtle-button" type="submit">Change password</button>
             </form>
           </section>
+          <section class="console-panel" data-settings-category="account">
+            <div class="console-panel-heading"><div><p>Account recovery</p><h1>Password recovery key</h1></div></div>
+            <p class="console-copy">Generate a recovery key and keep it somewhere safe. Use it with <b>Forgot password?</b> on the sign-in screen. WebGlow does not send password-reset email.</p>
+            <form id="recovery-token-form" class="console-form">
+              <label>Recovery key <input id="recovery-token-input" type="password" minlength="32" maxlength="256" pattern="[A-Za-z0-9_-]{32,256}" autocomplete="off" spellcheck="false" placeholder="Reveal, enter, or generate a recovery key" required /></label>
+              <div>
+                <button id="recovery-token-reveal" class="console-button subtle-button" type="button">Show current key</button>
+                <button id="recovery-token-copy" class="console-button subtle-button" type="button" disabled>Copy key</button>
+                <button id="recovery-token-generate" class="console-button subtle-button" type="button">Generate &amp; replace key</button>
+                <button class="console-button go-button" type="submit">Save key</button>
+                <button id="recovery-token-clear" class="console-button danger-button" type="button">Clear saved key</button>
+              </div>
+            </form>
+            <p id="recovery-token-status" class="console-copy" role="status">Loading recovery-key status…</p>
+          </section>
           <section class="console-panel" data-settings-category="server">
             <div class="console-panel-heading"><div><p>Automation</p><h1>API &amp; PWA</h1></div></div>
-            <p class="console-copy">Portal access uses a secure session. External controllers can use the optional Bearer token configured in the application environment.</p>
-            <ul class="console-list"><li>GET /api/v1/lights</li><li>POST /api/v1/lights/batch</li><li>POST /api/v1/scenes/:cue/go</li></ul>
+            <p class="console-copy">Management API routes accept your portal session or a Bearer token. Generate or save a token here; changes take effect immediately. The token is stored in WebGlow's private settings file. Clearing a saved token falls back to <code>WEBGLOW_API_TOKEN</code> if it is set.</p>
+            <form id="api-token-form" class="console-form">
+              <label>API Bearer token <input id="api-token-input" type="password" minlength="32" maxlength="256" pattern="[A-Za-z0-9_-]{32,256}" autocomplete="off" spellcheck="false" placeholder="Reveal, enter, or generate a token" required /></label>
+              <div>
+                <button id="api-token-reveal" class="console-button subtle-button" type="button">Show current token</button>
+                <button id="api-token-copy" class="console-button subtle-button" type="button" disabled>Copy token</button>
+                <button id="api-token-generate" class="console-button subtle-button" type="button">Generate &amp; replace token</button>
+                <button class="console-button go-button" type="submit">Save token</button>
+                <button id="api-token-clear" class="console-button danger-button" type="button">Clear saved token</button>
+              </div>
+            </form>
+            <p id="api-token-status" class="console-copy" role="status">Loading API-token status…</p>
+            <details class="api-help">
+              <summary>Lighting API quick reference</summary>
+              <p>In Program and Playback, hover or focus a fixture, group, cue, chase, or hit to reveal its filled-in request and copyable cURL command. Cue cards include direct GO and stack GO/Back calls. Use the Bearer token shown above.</p>
+              <ul class="console-list">
+                <li><code>PATCH /api/v1/lights/:id</code> — set brightness, colour, or other output fields.</li>
+                <li><code>POST /api/v1/lights/:id/dimmer</code> — increase/decrease by a percentage, toggle, turn on, or turn off.</li>
+                <li><code>POST /api/v1/fixture-groups/:groupId/dimmer</code> — the same dimmer actions for a saved group.</li>
+                <li><code>POST /api/v1/scenes/:cueId/go</code> — run one cue; <code>POST /api/v1/cue-stacks/:stackId/go</code> or <code>/back</code> steps the stack.</li>
+                <li><code>POST /api/v1/chases/:chaseId/control</code> with <code>{"action":"go"}</code> runs a saved chase.</li>
+                <li><code>POST /api/v1/hits/:hitId/trigger</code> runs a saved one-shot hit.</li>
+              </ul>
+              <p>Colour accepts a hex string such as <code>"#00D9FF"</code> or an RGB array such as <code>[0, 217, 255]</code>.</p>
+            </details>
             <button id="install-app" class="console-button subtle-button" type="button" hidden>Install WebGlow</button>
           </section>
           <section class="console-panel guest-settings-panel" data-settings-category="audience">
@@ -558,21 +617,45 @@
         <label>Username <input id="auth-username" autocomplete="username" required /></label>
         <label>Password <input id="auth-password" type="password" minlength="12" autocomplete="current-password" required /></label>
         <button id="auth-submit" class="console-button go-button" type="submit">Sign in</button>
-        <button id="show-reset" class="text-button" type="button" hidden>Reset password</button>
+        <button id="show-reset" class="text-button" type="button" hidden>Forgot password?</button>
         <p id="auth-error" class="form-message" role="alert"></p>
       </form>
     </div>
     <div id="reset-dialog" class="auth-dialog" role="dialog" aria-modal="true" aria-labelledby="reset-title" hidden>
       <form id="reset-form" class="auth-card">
-        <p class="eyebrow">Recovery</p><h1 id="reset-title">Reset portal password</h1><p class="subtle">Use the recovery token set as WEBGLOW_PASSWORD_RESET_TOKEN in your application environment.</p>
+        <p class="eyebrow">Recovery</p><h1 id="reset-title">Reset portal password</h1><p class="subtle">Enter the recovery key configured in Settings or with WEBGLOW_PASSWORD_RESET_TOKEN. WebGlow does not send email.</p>
         <label>Username <input id="reset-username" autocomplete="username" required /></label>
-        <label>Recovery token <input id="reset-token" type="password" required /></label>
+        <label>Recovery key <input id="reset-token" type="password" autocomplete="off" required /></label>
         <label>New password <input id="reset-password" type="password" minlength="12" autocomplete="new-password" required /></label>
         <button class="console-button go-button" type="submit">Reset password</button><button id="cancel-reset" class="text-button" type="button">Back to sign in</button><p id="reset-error" class="form-message" role="alert"></p>
       </form>
     </div>
     <dialog id="qr-modal" class="qr-modal" aria-label="Enlarged QR code">
       <div class="qr-modal-card"><button id="qr-modal-close" class="console-button subtle-button qr-modal-close" type="button" aria-label="Close QR code">×</button><img id="qr-modal-image" alt="Enlarged QR code" /><p id="qr-modal-label" class="console-copy"></p><button id="qr-modal-download" class="console-button go-button" type="button">Download transparent PNG</button></div>
+    </dialog>
+    <dialog id="cue-api-modal" class="qr-modal cue-api-modal" aria-labelledby="cue-api-title">
+      <div class="qr-modal-card cue-api-card">
+        <button id="cue-api-modal-close" class="console-button subtle-button qr-modal-close" type="button" aria-label="Close cue API details">×</button>
+        <p class="eyebrow">External control</p>
+        <h2 id="cue-api-title">Cue API trigger</h2>
+        <label>Trigger URL <input id="cue-api-url" type="text" readonly /></label>
+        <button id="copy-cue-api-url" class="console-button go-button" type="button">Copy URL</button>
+        <p class="console-copy">Send a POST request. External clients must include an <code>Authorization: Bearer &lt;YOUR_TOKEN&gt;</code> header.</p>
+        <label>cURL example <textarea id="cue-api-curl" rows="3" readonly spellcheck="false"></textarea></label>
+        <button id="copy-cue-api-curl" class="console-button subtle-button" type="button">Copy cURL</button>
+        <hr class="cue-api-divider" />
+        <h3>FreeShow HTTP Emitter</h3>
+        <p class="console-copy">FreeShow sends message name/value pairs as a JSON body, not HTTP headers. Generate a key that can trigger only this cue, then add a message named <code>triggerToken</code> with the key as its value.</p>
+        <label>Message name <input type="text" value="triggerToken" readonly /></label>
+        <label>Message value <input id="cue-trigger-key" type="password" autocomplete="off" readonly /></label>
+        <div class="cue-trigger-actions">
+          <button id="load-cue-trigger-key" class="console-button subtle-button" type="button">Show current key</button>
+          <button id="copy-cue-trigger-key" class="console-button subtle-button" type="button" disabled>Copy key</button>
+          <button id="generate-cue-trigger-key" class="console-button go-button" type="button">Generate / rotate key</button>
+          <button id="revoke-cue-trigger-key" class="console-button danger-button" type="button">Revoke key</button>
+        </div>
+        <p id="cue-trigger-key-status" class="console-copy" role="status">No key loaded. Generate or show this cue's trigger key.</p>
+      </div>
     </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     <script src="/app.js" defer></script>

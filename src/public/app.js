@@ -172,6 +172,49 @@
       helper.remove();
     }
   }
+  function apiCallControl(title, method, path, body, additionalRequests = []) {
+    const base = state.settings.publicBaseUrl || window.location.origin;
+    const quoteShell = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
+    const control = element("div", "api-call-control");
+    const trigger = button("API", "api-call-trigger");
+    trigger.title = "Hover or focus to view and copy the prefilled API request";
+    trigger.setAttribute("aria-label", "Show API call for " + title);
+    const tooltip = element("div", "api-call-tooltip");
+    tooltip.setAttribute("role", "group");
+    tooltip.append(element("strong", "", title));
+    [{ method, path, body }, ...additionalRequests].forEach((request) => {
+      const url = new URL(API + request.path, base).toString();
+      const serializedBody = request.body === undefined ? "" : JSON.stringify(request.body, null, 2);
+      const curl = [
+        "curl --request " + request.method + " " + quoteShell(url),
+        "  --header 'Authorization: Bearer <YOUR_TOKEN>'",
+        ...(request.body === undefined ? [] : ["  --header 'Content-Type: application/json'", "  --data-raw " + quoteShell(serializedBody)]),
+      ].join(" \\\n");
+      const example = element("div", "api-call-request");
+      if (request.label) example.append(element("strong", "", request.label));
+      example.append(element("code", "api-call-endpoint", request.method + " " + url));
+      if (serializedBody) example.append(element("pre", "api-call-body", serializedBody));
+      const actions = element("div", "api-call-actions");
+      const copyUrl = button("Copy URL", "api-call-copy");
+      copyUrl.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        await copyText(url);
+        notify("API URL copied.", "success");
+      });
+      const copy = button("Copy cURL", "api-call-copy");
+      copy.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        await copyText(curl);
+        notify("API cURL copied. Replace <YOUR_TOKEN> with your Bearer token.", "success");
+      });
+      actions.append(copyUrl, copy);
+      example.append(actions);
+      tooltip.append(example);
+    });
+    control.append(trigger, tooltip);
+    return control;
+  }
+  window.webglowApiCallControl = apiCallControl;
   function targetIds() {
     if (state.programmerGuestTarget) return selectedLights().map((light) => light.id);
     return state.selected.size ? [...state.selected] : "all";
@@ -179,6 +222,121 @@
   function selectedLights() {
     if (state.programmerGuestTarget) return state.lights.filter((light) => light.guest);
     return state.selected.size ? state.lights.filter((light) => state.selected.has(light.id)) : state.lights;
+  }
+  function colorClamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+  function colorHexToRgb(hex) {
+    const value = /^#[0-9A-F]{6}$/i.test(hex) ? hex.slice(1) : "000000";
+    return {
+      red: Number.parseInt(value.slice(0, 2), 16),
+      green: Number.parseInt(value.slice(2, 4), 16),
+      blue: Number.parseInt(value.slice(4, 6), 16),
+    };
+  }
+  function colorRgbToHex(red, green, blue) {
+    return "#" + [red, green, blue].map((value) => Math.round(colorClamp(Number(value) || 0, 0, 255)).toString(16).padStart(2, "0")).join("").toUpperCase();
+  }
+  function colorRgbToHsi({ red, green, blue }) {
+    const r = red / 255;
+    const g = green / 255;
+    const b = blue / 255;
+    const intensity = (r + g + b) / 3;
+    const minimum = Math.min(r, g, b);
+    const saturation = intensity === 0 ? 0 : 1 - minimum / intensity;
+    const numerator = 0.5 * ((r - g) + (r - b));
+    const denominator = Math.sqrt((r - g) ** 2 + (r - b) * (g - b));
+    let hue = 0;
+    if (denominator > 0.000001) {
+      const angle = Math.acos(colorClamp(numerator / denominator, -1, 1)) * 180 / Math.PI;
+      hue = b > g ? 360 - angle : angle;
+    }
+    return {
+      hue: Math.round(hue) % 360,
+      saturation: Math.round(saturation * 100),
+      intensity: Math.round(intensity * 100),
+    };
+  }
+  function colorHsiToHex(hue, saturation, intensity) {
+    const h = ((Number(hue) % 360) + 360) % 360;
+    const s = colorClamp(Number(saturation) / 100, 0, 1);
+    const i = colorClamp(Number(intensity) / 100, 0, 1);
+    let red;
+    let green;
+    let blue;
+    const radians = (degrees) => degrees * Math.PI / 180;
+    if (h < 120) {
+      blue = i * (1 - s);
+      red = i * (1 + s * Math.cos(radians(h)) / Math.cos(radians(60 - h)));
+      green = 3 * i - (red + blue);
+    } else if (h < 240) {
+      const sectorHue = h - 120;
+      red = i * (1 - s);
+      green = i * (1 + s * Math.cos(radians(sectorHue)) / Math.cos(radians(60 - sectorHue)));
+      blue = 3 * i - (red + green);
+    } else {
+      const sectorHue = h - 240;
+      green = i * (1 - s);
+      blue = i * (1 + s * Math.cos(radians(sectorHue)) / Math.cos(radians(60 - sectorHue)));
+      red = 3 * i - (green + blue);
+    }
+    return colorRgbToHex(red * 255, green * 255, blue * 255);
+  }
+  function syncProgramColorPicker() {
+    const color = $("#program-colour").value.toUpperCase();
+    $("#program-color-preview").style.backgroundColor = color;
+    $("#program-color-hex").textContent = color;
+    const rgb = colorHexToRgb(color);
+    const models = { rgb, hsi: colorRgbToHsi(rgb) };
+    Object.entries(models).forEach(([model, components]) => {
+      const controls = $("#program-color-" + model);
+      Object.entries(components).forEach(([channel, value]) => {
+        controls.querySelectorAll(`[data-color-channel="${channel}"]`).forEach((input) => { input.value = String(value); });
+      });
+    });
+  }
+  function commitProgramColor(color) {
+    const picker = $("#program-colour");
+    picker.value = /^#[0-9A-F]{6}$/i.test(color) ? color.toUpperCase() : "#000000";
+    const normalized = picker.value.toUpperCase();
+    const firstPaletteColor = $("#program-color-palette input[type=\"color\"]");
+    if (firstPaletteColor) {
+      firstPaletteColor.value = normalized;
+      const value = firstPaletteColor.closest(".color-picker-row")?.querySelector(".color-picker-value");
+      if (value) value.textContent = normalized;
+    }
+    syncProgramColorPicker();
+    syncProgrammerFromInputs();
+    updateCommandLine();
+    scheduleProgrammerApply();
+  }
+  function updateProgramColorFromComponent(input) {
+    const controls = input.closest("[data-color-controls]");
+    const model = controls?.dataset.colorControls;
+    const channel = input.dataset.colorChannel;
+    const limits = model === "rgb"
+      ? { red: [0, 255], green: [0, 255], blue: [0, 255] }
+      : model === "hsi" ? { hue: [0, 359], saturation: [0, 100], intensity: [0, 100] } : null;
+    const bounds = limits?.[channel];
+    if (!controls || !bounds || input.value === "") return;
+    const value = Math.round(colorClamp(Number(input.value), bounds[0], bounds[1]));
+    if (!Number.isFinite(value)) return;
+    controls.querySelectorAll(`[data-color-channel="${channel}"]`).forEach((field) => { field.value = String(value); });
+    const componentValue = (name) => Number(controls.querySelector(`input[type="number"][data-color-channel="${name}"]`).value);
+    const color = model === "rgb"
+      ? colorRgbToHex(componentValue("red"), componentValue("green"), componentValue("blue"))
+      : colorHsiToHex(componentValue("hue"), componentValue("saturation"), componentValue("intensity"));
+    commitProgramColor(color);
+  }
+  function setProgramColorMode(mode) {
+    const selectedMode = mode === "hsi" ? "hsi" : "rgb";
+    $("#program-color-rgb").hidden = selectedMode !== "rgb";
+    $("#program-color-hsi").hidden = selectedMode !== "hsi";
+    document.querySelectorAll("[data-color-mode]").forEach((button) => {
+      const active = button.dataset.colorMode === selectedMode;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
   }
   function effectiveProgrammer() {
     const grand = Number($("#grand-master").value) / 100;
@@ -243,6 +401,7 @@
       renderPalettePickers(preset.colors, preset.colorTransitions);
     }
     state.programmer.pattern = preset.pattern;
+    syncProgramColorPicker();
     updateMultiChaseControls();
     syncProgrammerFromInputs();
     document.querySelectorAll("[data-effect-preset]").forEach((button) => {
@@ -288,8 +447,12 @@
       transition.addEventListener("change", () => { syncProgrammerFromInputs(); scheduleProgrammerApply(); });
       input.addEventListener("input", () => {
         value.textContent = input.value.toUpperCase();
-        if (index === 0) $("#program-colour").value = input.value;
+        if (index === 0) {
+          $("#program-colour").value = input.value;
+          syncProgramColorPicker();
+        }
         syncProgrammerFromInputs();
+        if (index === 0) updateCommandLine();
         scheduleProgrammerApply();
       });
       const remove = button("×", "console-button subtle-button color-remove");
@@ -302,8 +465,11 @@
         next.splice(index, 1);
         const nextTransitions = [...document.querySelectorAll("#program-color-palette [data-color-transition]")].map((item) => item.value);
         nextTransitions.splice(index, 1);
+        if (index === 0) $("#program-colour").value = next[0];
         renderPalettePickers(next, nextTransitions);
+        syncProgramColorPicker();
         syncProgrammerFromInputs();
+        if (index === 0) updateCommandLine();
         scheduleProgrammerApply();
       });
       row.append(input, name, value, transition, remove);
@@ -521,19 +687,46 @@
       : state.selected.size ? state.selected.size + " selected" : "All fixtures";
   }
   function renderFixtureGroupControls() {
-    const select = $("#fixture-group-select");
-    if (!select) return;
+    const pool = $("#fixture-group-pool");
+    if (!pool) return;
     const groups = state.settings.fixtureGroups || [];
     const existingId = groups.some((group) => group.id === state.selectedFixtureGroupId) ? state.selectedFixtureGroupId : "";
     state.selectedFixtureGroupId = existingId;
-    select.replaceChildren(new Option(groups.length ? "Choose a group" : "No saved groups", ""));
-    groups.forEach((group) => select.append(new Option(group.name + " · " + group.fixtureIds.length + " fixtures", group.id)));
-    select.value = existingId;
+    pool.replaceChildren();
+    groups.forEach((group, index) => {
+      const entry = element("div", "fixture-group-entry");
+      const groupButton = button("", "fixture-group-slot");
+      const fixtureCount = group.fixtureIds.length;
+      groupButton.setAttribute("aria-label", group.name + ", " + fixtureCount + " fixtures. Select group.");
+      groupButton.setAttribute("aria-pressed", String(group.id === existingId));
+      groupButton.title = "Select " + group.name;
+      groupButton.append(
+        element("span", "fixture-group-slot-number", String(index + 1).padStart(2, "0")),
+        element("strong", "", group.name),
+        element("small", "", fixtureCount + " fixture" + (fixtureCount === 1 ? "" : "s")),
+      );
+      groupButton.addEventListener("click", () => chooseFixtureGroup(group.id));
+      entry.append(groupButton, apiCallControl(
+        "Group · " + group.name,
+        "POST",
+        "/fixture-groups/" + encodeURIComponent(group.id) + "/go",
+        { state: { on: false, fadeMs: 500 } },
+        [
+          { label: "Increase dimmer by 10%", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/dimmer", body: { action: "increase", percent: 10 } },
+          { label: "Set RGB colour", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/go", body: { state: { color: [0, 0, 0] } } },
+        ],
+      ));
+      pool.append(entry);
+    });
+    $("#fixture-group-empty").hidden = groups.length > 0;
+    $("#fixture-group-summary").textContent = groups.length
+      ? groups.length + " saved · " + state.selected.size + " selected"
+      : "No groups stored";
     const selected = groups.find((group) => group.id === existingId);
-    $("#select-fixture-group").disabled = !selected || !selected.fixtureIds.length;
     $("#fixture-group-on").disabled = !selected || !selected.fixtureIds.length;
     $("#fixture-group-off").disabled = !selected || !selected.fixtureIds.length;
     $("#update-fixture-group").disabled = !selected || !state.selected.size;
+    $("#rename-fixture-group").disabled = !selected;
     $("#delete-fixture-group").disabled = !selected;
   }
   function setCueTargetControls() {
@@ -596,7 +789,7 @@
         updateCommandLine();
       });
       item.addEventListener("dragstart", (event) => {
-        if (event.target.closest(".fixture-order-control")) { event.preventDefault(); return; }
+        if (event.target.closest(".fixture-order-control, .api-call-control")) { event.preventDefault(); return; }
         state.draggingFixtureId = light.id;
         state.justDraggedFixture = true;
         event.dataTransfer?.setData("text/plain", light.id);
@@ -617,7 +810,16 @@
         void saveFixtureOrder(reordered.map((candidate) => candidate.id));
       });
       item.addEventListener("dragend", () => { state.draggingFixtureId = null; window.setTimeout(() => { state.justDraggedFixture = false; }, 250); });
-      item.append(fixture);
+      item.append(fixture, apiCallControl(
+        "Fixture · " + light.name,
+        "PATCH",
+        "/lights/" + encodeURIComponent(light.id),
+        { on: light.state.on, brightness: light.state.brightness, color: light.state.color },
+        [
+          { label: "Increase dimmer by 10%", method: "POST", path: "/lights/" + encodeURIComponent(light.id) + "/dimmer", body: { action: "increase", percent: 10 } },
+          { label: "Set RGB colour", method: "PATCH", path: "/lights/" + encodeURIComponent(light.id), body: { color: [0, 0, 0] } },
+        ],
+      ));
       if (mode === "custom") {
         const controls = element("div", "fixture-order-controls");
         const moveUp = button("↑", "fixture-order-control");
@@ -962,6 +1164,14 @@
       list.append(row);
     });
   }
+  function compareCueIds(left, right) {
+    const numericCueId = /^\d{1,3}(?:\.\d{1,3})?$/;
+    const leftIsNumeric = numericCueId.test(left);
+    const rightIsNumeric = numericCueId.test(right);
+    if (leftIsNumeric && rightIsNumeric) return Number(left) - Number(right) || left.localeCompare(right);
+    if (leftIsNumeric !== rightIsNumeric) return leftIsNumeric ? -1 : 1;
+    return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+  }
   function renderCueList() {
     const list = $("#cue-list");
     list.replaceChildren();
@@ -1029,7 +1239,7 @@
     $("#cue-stack-earlier").disabled = stackIndex <= 0;
     $("#cue-stack-later").disabled = stackIndex < 0 || stackIndex >= state.stacks.length - 1;
     const rank = new Map((stack?.cueOrder || []).map((id, index) => [id, index]));
-    const visibleScenes = state.scenes.filter((scene) => scene.stackId === (stack?.id || "main")).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || Number(left.id) - Number(right.id));
+    const visibleScenes = state.scenes.filter((scene) => scene.stackId === (stack?.id || "main")).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || compareCueIds(left.id, right.id));
     const knownCueIds = new Set(state.scenes.map((scene) => scene.id));
     state.selectedCueIds = new Set([...state.selectedCueIds].filter((id) => knownCueIds.has(id)));
     const moveTarget = $("#cue-move-target");
@@ -1049,6 +1259,7 @@
       row.draggable = true;
       row.dataset.cueId = scene.id;
       row.addEventListener("dragstart", (event) => {
+        if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
         state.draggingCueId = scene.id;
         event.dataTransfer?.setData("text/plain", scene.id);
         event.dataTransfer?.setData("application/x-webglow-cue", scene.id);
@@ -1070,13 +1281,31 @@
           .then((result) => { state.stacks = state.stacks.map((item) => item.id === result.stack.id ? result.stack : item); renderCueList(); })
           .catch(handleError);
       });
+      const cueNumber = button(scene.id, "cue-number");
+      cueNumber.title = "Click to view the API URL for triggering this cue";
+      cueNumber.setAttribute("aria-label", "Show API trigger URL for cue " + scene.id);
+      cueNumber.addEventListener("click", (event) => {
+        if (state.justDraggedCue || event.target.closest?.(".reorder-grip")) return;
+        openCueApiModal(scene);
+      });
+      const fadeControl = element("label", "cue-fade-editor");
+      fadeControl.title = "Default fade duration. Advanced per-attribute timings can override this value.";
+      const fadeInput = document.createElement("input");
+      fadeInput.type = "number";
+      fadeInput.min = "0";
+      fadeInput.max = "60";
+      fadeInput.step = "0.01";
+      fadeInput.value = String(Number(scene.state.fadeMs || 0) / 1000);
+      fadeInput.setAttribute("aria-label", "Fade time for cue " + scene.id + " in seconds");
+      fadeInput.addEventListener("pointerdown", (event) => event.stopPropagation());
+      fadeInput.addEventListener("change", () => { void updateCueFade(scene.id, fadeInput); });
+      fadeControl.append(fadeInput, element("span", "", "s"));
       row.append(
-        element("strong", "cue-number", scene.id),
+        cueNumber,
         element("span", "cue-name", scene.name),
         element("span", "cue-targets", (scene.ids === "all" ? "All · dynamic" : scene.ids === "guests" ? "Guests · dynamic" : scene.ids.length + " selected") + (scene.scaleEffect ? " · scaled" : "")),
-        element("span", "cue-fade", (Number(scene.state.fadeMs || 0) / 1000) + " s"),
+        fadeControl,
       );
-      const cueNumber = row.querySelector(".cue-number");
       const grip = element("span", "reorder-grip", "⠿");
       grip.title = "Drag to reorder this cue";
       cueNumber.prepend(grip);
@@ -1122,6 +1351,16 @@
       later.addEventListener("click", () => { void moveCueOrder(scene.id, 1); });
       deleteCue.addEventListener("click", () => deleteCueById(scene.id));
       actions.append(selectCue, load, go, update, earlier, later, deleteCue);
+      actions.append(apiCallControl(
+        "Cue " + scene.id + " · " + scene.name,
+        "POST",
+        "/scenes/" + encodeURIComponent(scene.id) + "/go",
+        undefined,
+        [
+          { label: "GO next in " + (stack?.name || "Main"), method: "POST", path: "/cue-stacks/" + encodeURIComponent(scene.stackId || stack?.id || "main") + "/go" },
+          { label: "Back in " + (stack?.name || "Main"), method: "POST", path: "/cue-stacks/" + encodeURIComponent(scene.stackId || stack?.id || "main") + "/back" },
+        ],
+      ));
       row.append(actions);
       list.append(row);
     });
@@ -1139,7 +1378,7 @@
     const stack = state.stacks.find((candidate) => candidate.id === state.activeCueStackId);
     if (!stack) return;
     const rank = new Map(stack.cueOrder.map((id, index) => [id, index]));
-    const ordered = state.scenes.filter((scene) => scene.stackId === stack.id).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || Number(left.id) - Number(right.id));
+    const ordered = state.scenes.filter((scene) => scene.stackId === stack.id).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || compareCueIds(left.id, right.id));
     const from = ordered.findIndex((scene) => scene.id === cueId);
     const to = from + direction;
     if (from < 0 || to < 0 || to >= ordered.length) return;
@@ -1195,6 +1434,16 @@
       add("Persistent storage", state.settings.server.persistence);
     }
   }
+  function renderSecretStatus() {
+    const apiConfigured = state.settings.controllerBearerTokenConfigured === true;
+    const recoveryConfigured = state.settings.passwordResetConfigured === true;
+    $("#api-token-status").textContent = apiConfigured
+      ? "A Bearer token is active. Reveal it here or generate a replacement."
+      : "No Bearer token is configured. Generate one to enable token-authenticated management API access.";
+    $("#recovery-token-status").textContent = recoveryConfigured
+      ? "A recovery key is configured. Keep a copy somewhere safe."
+      : "No recovery key is configured. Generate one to enable Forgot password? on the sign-in screen.";
+  }
   function renderGuestSharing() {
     const enabled = state.settings.guestRegistrationEnabled === true;
     $("#guest-registration-enabled").checked = enabled;
@@ -1239,12 +1488,103 @@
     if (typeof modal.showModal === "function") modal.showModal();
     else modal.setAttribute("open", "");
   }
+  function openCueApiModal(scene) {
+    const base = state.settings.publicBaseUrl || window.location.origin;
+    const url = new URL("/api/v1/scenes/" + encodeURIComponent(scene.id) + "/go", base).toString();
+    $("#cue-api-title").textContent = "Cue " + scene.id + " · " + scene.name;
+    $("#cue-api-url").value = url;
+    $("#cue-api-curl").value = "curl --request POST '" + url + "' --header 'Authorization: Bearer <YOUR_TOKEN>'";
+    const modal = $("#cue-api-modal");
+    modal.dataset.sceneId = scene.id;
+    $("#cue-trigger-key").value = "";
+    $("#cue-trigger-key").type = "password";
+    $("#load-cue-trigger-key").textContent = "Show current key";
+    $("#copy-cue-trigger-key").disabled = true;
+    $("#cue-trigger-key-status").textContent = "No key loaded. Generate or show this cue's trigger key.";
+    if (typeof modal.showModal === "function") modal.showModal();
+    else modal.setAttribute("open", "");
+  }
+  function closeCueApiModal() {
+    $("#cue-api-modal").close();
+    $("#cue-trigger-key").value = "";
+    $("#cue-trigger-key").type = "password";
+  }
   document.addEventListener("click", (event) => {
     const image = event.target.closest?.("img.qr-code-preview");
     if (image) openQrModal(image);
   });
   $("#qr-modal-close").addEventListener("click", () => $("#qr-modal").close());
   $("#qr-modal").addEventListener("click", (event) => { if (event.target === event.currentTarget) event.currentTarget.close(); });
+  $("#cue-api-modal-close").addEventListener("click", closeCueApiModal);
+  $("#cue-api-modal").addEventListener("click", (event) => { if (event.target === event.currentTarget) closeCueApiModal(); });
+  $("#cue-api-modal").addEventListener("close", () => {
+    $("#cue-trigger-key").value = "";
+    $("#cue-trigger-key").type = "password";
+    $("#copy-cue-trigger-key").disabled = true;
+    $("#load-cue-trigger-key").textContent = "Show current key";
+  });
+  $("#copy-cue-api-url").addEventListener("click", async () => {
+    await copyText($("#cue-api-url").value);
+    notify("Cue trigger URL copied.", "success");
+  });
+  $("#copy-cue-api-curl").addEventListener("click", async () => {
+    await copyText($("#cue-api-curl").value);
+    notify("Cue cURL command copied.", "success");
+  });
+  $("#load-cue-trigger-key").addEventListener("click", async () => {
+    const input = $("#cue-trigger-key");
+    if (input.type === "text") {
+      input.type = "password";
+      $("#load-cue-trigger-key").textContent = "Show current key";
+      return;
+    }
+    try {
+      const cueId = $("#cue-api-modal").dataset.sceneId;
+      const result = await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token");
+      input.value = result.token || "";
+      if (result.configured) {
+        input.type = "text";
+        $("#load-cue-trigger-key").textContent = "Hide key";
+        $("#copy-cue-trigger-key").disabled = false;
+        $("#cue-trigger-key-status").textContent = "This key can trigger only this cue. Add it to a FreeShow message named triggerToken.";
+      } else {
+        $("#copy-cue-trigger-key").disabled = true;
+        $("#cue-trigger-key-status").textContent = "No FreeShow trigger key is configured for this cue. Generate one below.";
+      }
+    } catch (error) { handleError(error); }
+  });
+  $("#generate-cue-trigger-key").addEventListener("click", async () => {
+    if (!window.confirm("Generate or rotate this cue's FreeShow key? The previous key will stop working.")) return;
+    try {
+      const cueId = $("#cue-api-modal").dataset.sceneId;
+      const result = await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token", { method: "POST", body: {} });
+      $("#cue-trigger-key").value = result.token;
+      $("#cue-trigger-key").type = "text";
+      $("#load-cue-trigger-key").textContent = "Hide key";
+      $("#copy-cue-trigger-key").disabled = false;
+      $("#cue-trigger-key-status").textContent = "Copy this key into FreeShow as the value of a message named triggerToken.";
+      notify("Cue-only FreeShow key generated.", "success");
+    } catch (error) { handleError(error); }
+  });
+  $("#copy-cue-trigger-key").addEventListener("click", async () => {
+    const token = $("#cue-trigger-key").value;
+    if (!token) return;
+    await copyText(token);
+    notify("Cue-only FreeShow key copied.", "success");
+  });
+  $("#revoke-cue-trigger-key").addEventListener("click", async () => {
+    if (!window.confirm("Revoke this cue's FreeShow key? It will no longer trigger the cue.")) return;
+    try {
+      const cueId = $("#cue-api-modal").dataset.sceneId;
+      await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token", { method: "DELETE" });
+      $("#cue-trigger-key").value = "";
+      $("#cue-trigger-key").type = "password";
+      $("#load-cue-trigger-key").textContent = "Show current key";
+      $("#copy-cue-trigger-key").disabled = true;
+      $("#cue-trigger-key-status").textContent = "The FreeShow trigger key was revoked.";
+      notify("Cue-only FreeShow key revoked.", "success");
+    } catch (error) { handleError(error); }
+  });
   $("#qr-modal-download").addEventListener("click", async () => {
     try { await downloadQrPng($("#qr-modal-image").src, $("#qr-modal").dataset.filename || "WebGlow-QR.png"); notify("Transparent PNG downloaded.", "success"); }
     catch (error) { handleError(error); }
@@ -1495,6 +1835,7 @@
     state.settings = await api("/settings");
     $("#public-base-url").value = state.settings.publicBaseUrl || "";
     renderServerDetails(state.metrics);
+    renderSecretStatus();
     renderGuestSharing();
     $("#history-retention").value = state.settings.historyRetention || "month";
     $("#guest-auto-remove-enabled").checked = state.settings.guestAutoRemoveEnabled === true;
@@ -1690,9 +2031,11 @@
   function selectedFixtureGroup() {
     return (state.settings.fixtureGroups || []).find((group) => group.id === state.selectedFixtureGroupId);
   }
-  function chooseFixtureGroup() {
+  function chooseFixtureGroup(groupId = state.selectedFixtureGroupId) {
+    if (groupId) state.selectedFixtureGroupId = groupId;
     const group = selectedFixtureGroup();
     if (!group) return;
+    $("#fixture-group-name").value = group.name;
     const known = new Set(state.lights.map((light) => light.id));
     state.programmerGuestTarget = false;
     state.selected = new Set(group.fixtureIds.filter((id) => known.has(id)));
@@ -1729,20 +2072,30 @@
       notify("Fixture group “" + result.group.name + "” saved.", "success");
     } catch (error) { handleError(error); }
   }
+  async function persistFixtureGroupUpdate(group, changes, action) {
+    const result = await api("/fixture-groups/" + encodeURIComponent(group.id), { method: "PATCH", body: changes });
+    state.settings.fixtureGroups = (state.settings.fixtureGroups || []).map((candidate) => candidate.id === group.id ? result.group : candidate);
+    $("#fixture-group-name").value = result.group.name;
+    renderFixtureGroupControls();
+    notify("Fixture group “" + result.group.name + "” " + action + ".", "success");
+  }
   async function updateFixtureGroup() {
     const group = selectedFixtureGroup();
     if (!group) { notify("Choose a fixture group to edit.", "error"); return; }
     if (!state.selected.size) { notify("Select the fixtures that should belong to this group.", "error"); return; }
     const name = $("#fixture-group-name").value.trim();
     try {
-      const result = await api("/fixture-groups/" + encodeURIComponent(group.id), {
-        method: "PATCH",
-        body: { fixtureIds: [...state.selected], ...(name && name !== group.name ? { name } : {}) },
-      });
-      state.settings.fixtureGroups = state.settings.fixtureGroups.map((candidate) => candidate.id === group.id ? result.group : candidate);
-      $("#fixture-group-name").value = result.group.name;
-      renderFixtureGroupControls();
-      notify("Fixture group “" + result.group.name + "” updated.", "success");
+      await persistFixtureGroupUpdate(group, { fixtureIds: [...state.selected], ...(name && name !== group.name ? { name } : {}) }, "updated");
+    } catch (error) { handleError(error); }
+  }
+  async function renameFixtureGroup() {
+    const group = selectedFixtureGroup();
+    if (!group) { notify("Choose a fixture group to rename.", "error"); return; }
+    const name = $("#fixture-group-name").value.trim();
+    if (!name) { notify("Enter a name for this fixture group.", "error"); return; }
+    if (name === group.name) { notify("Group name is unchanged."); return; }
+    try {
+      await persistFixtureGroupUpdate(group, { name }, "renamed");
     } catch (error) { handleError(error); }
   }
   async function deleteFixtureGroup() {
@@ -1789,7 +2142,7 @@
         },
       });
       state.scenes.push(result.scene);
-      state.scenes.sort((left, right) => Number(left.id) - Number(right.id));
+      state.scenes.sort((left, right) => compareCueIds(left.id, right.id));
       const stack = state.stacks.find((item) => item.id === result.scene.stackId);
       if (stack && !stack.cueOrder.includes(result.scene.id)) stack.cueOrder.push(result.scene.id);
       state.activeCueStackId = result.scene.stackId;
@@ -1798,7 +2151,8 @@
       await state.timecodeConsole?.recordStackCue(result.scene.id, result.scene.stackId, stackRecordPosition);
       if (recordLive) await state.timecodeConsole.recordCueAtCurrentLtc(result.scene.id, recordPosition);
       const next = Number(id) + 1;
-      if (Number.isFinite(next)) $("#cue-number").value = String(next);
+      const nextId = Number.isFinite(next) && next <= 999 ? String(next) : "";
+      $("#cue-number").value = nextId && !state.scenes.some((scene) => scene.id === nextId) ? nextId : allocateCueIds(1)[0] || "";
       $("#cue-name").value = "";
       await loadHistory();
       notify("Cue " + id + " recorded.", "success");
@@ -1828,6 +2182,27 @@
       notify("Cue " + scene.id + " updated from the programmer.", "success");
     } catch (error) { handleError(error); }
   }
+  async function updateCueFade(cueId, input) {
+    const current = state.scenes.find((scene) => scene.id === cueId);
+    if (!current) return;
+    const value = input.value.trim();
+    const seconds = Number(value);
+    if (!value || !Number.isFinite(seconds) || seconds < 0 || seconds > 60) {
+      input.value = String(Number(current.state.fadeMs || 0) / 1000);
+      notify("Fade must be between 0 and 60 seconds.", "error");
+      return;
+    }
+    const fadeMs = Math.round(seconds * 1000);
+    try {
+      const result = await api("/scenes/" + encodeURIComponent(cueId), { method: "PATCH", body: { state: { fadeMs } } });
+      Object.assign(current, result.scene);
+      input.value = String(Number(current.state.fadeMs || 0) / 1000);
+      notify("Cue " + cueId + " fade updated to " + (fadeMs / 1000) + " s.", "success");
+    } catch (error) {
+      input.value = String(Number(current.state.fadeMs || 0) / 1000);
+      handleError(error);
+    }
+  }
   function readCueMetadata(clearFollow) {
     const attributeTimings = {};
     for (const [group, selector] of [["intensity", "#cue-intensity-timing"], ["colour", "#cue-colour-timing"], ["effect", "#cue-effect-timing"], ["media", "#cue-media-timing"]]) {
@@ -1851,7 +2226,7 @@
     const stack = state.stacks.find((candidate) => candidate.id === state.activeCueStackId);
     const order = new Map((stack?.cueOrder || []).map((id, index) => [id, index]));
     const stackScenes = state.scenes.filter((scene) => scene.stackId === state.activeCueStackId)
-      .sort((left, right) => (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.id) ?? Number.MAX_SAFE_INTEGER) || Number(left.id) - Number(right.id));
+      .sort((left, right) => (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.id) ?? Number.MAX_SAFE_INTEGER) || compareCueIds(left.id, right.id));
     if (!stackScenes.length) {
       notify("Record a cue before using GO.", "error");
       return;
@@ -2178,9 +2553,15 @@
     $("#program-colour").value = state.programmer.color;
     state.programmer.colorTransitions = Array.from({ length: state.programmer.colors.length }, (_, index) => state.programmer.colorTransitions[index] || "snap");
     renderPalettePickers(state.programmer.colors, state.programmer.colorTransitions);
+    syncProgramColorPicker();
     $("#program-color-step").value = String(state.programmer.colorStepMs / 1000);
     $("#program-pattern").value = state.programmer.pattern === "multi-chase" ? "chase" : state.programmer.pattern;
-    $("#program-fade").value = String(state.programmer.fadeMs);
+    const fadeSelect = $("#program-fade");
+    const fadeValue = String(state.programmer.fadeMs);
+    if (![...fadeSelect.options].some((option) => option.value === fadeValue)) {
+      fadeSelect.add(new Option((Number(state.programmer.fadeMs) / 1000) + " s", fadeValue));
+    }
+    fadeSelect.value = fadeValue;
     $("#program-media-opacity").value = String(state.programmer.mediaOpacity);
     $("#program-media-opacity-output").textContent = state.programmer.mediaOpacity + "%";
     const mediaId = typeof state.programmer.mediaUrl === "string" ? state.programmer.mediaUrl.match(/^\/media\/([^/?#]+)/)?.[1] : null;
@@ -2351,12 +2732,9 @@
     notify(preset.textContent + " master preset selected.", "success");
   }));
   $("#tap-tempo").addEventListener("click", tapTempo);
-  $("#program-colour").addEventListener("input", () => {
-    const first = $("#program-color-palette input[type=\"color\"]");
-    if (first) { first.value = $("#program-colour").value; first.dispatchEvent(new Event("input", { bubbles: true })); }
-    else { syncProgrammerFromInputs(); scheduleProgrammerApply(); }
-    updateCommandLine();
-  });
+  $("#program-colour").addEventListener("input", () => { commitProgramColor($("#program-colour").value); });
+  document.querySelectorAll("[data-color-channel]").forEach((input) => input.addEventListener("input", () => updateProgramColorFromComponent(input)));
+  document.querySelectorAll("[data-color-mode]").forEach((button) => button.addEventListener("click", () => setProgramColorMode(button.dataset.colorMode)));
   $("#program-pattern").addEventListener("change", () => {
     if ($("#program-pattern").value !== "chase" && state.programmer.pattern === "multi-chase") state.programmer.pattern = $("#program-pattern").value;
     updateMultiChaseControls(); syncProgrammerFromInputs(); updateCommandLine(); scheduleProgrammerApply();
@@ -2422,17 +2800,11 @@
     renderFixtureGrid();
     notify("All fixtures selected.", "success");
   });
-  $("#fixture-group-select").addEventListener("change", (event) => {
-    state.selectedFixtureGroupId = event.currentTarget.value;
-    const group = selectedFixtureGroup();
-    $("#fixture-group-name").value = group?.name || "";
-    renderFixtureGroupControls();
-  });
-  $("#select-fixture-group").addEventListener("click", chooseFixtureGroup);
   $("#fixture-group-on").addEventListener("click", () => { void setFixtureGroupOutput(true); });
   $("#fixture-group-off").addEventListener("click", () => { void setFixtureGroupOutput(false); });
   $("#save-fixture-group").addEventListener("click", () => { void saveFixtureGroup(); });
   $("#update-fixture-group").addEventListener("click", () => { void updateFixtureGroup(); });
+  $("#rename-fixture-group").addEventListener("click", () => { void renameFixtureGroup(); });
   $("#delete-fixture-group").addEventListener("click", () => { void deleteFixtureGroup(); });
   $("#cue-target-mode").addEventListener("change", () => {
     if (["guests", "all"].includes($("#cue-target-mode").value)) $("#cue-scale-effect").checked = true;
@@ -2596,6 +2968,100 @@
   $("#use-tunnel-hostname").addEventListener("click", () => {
     const hostname = $("#cloudflared-hostname").value.trim();
     if (hostname) $("#public-base-url").value = "https://" + hostname;
+  });
+  function bindSecretControls({ endpoint, inputId, revealId, copyId, generateId, clearId, formId, statusId, label, onConfigured }) {
+    const input = $("#" + inputId);
+    const reveal = $("#" + revealId);
+    const copy = $("#" + copyId);
+    const status = $("#" + statusId);
+    input.addEventListener("input", () => { copy.disabled = !input.value; });
+    reveal.addEventListener("click", async () => {
+      if (input.type === "text") {
+        input.type = "password";
+        reveal.textContent = "Show current " + label;
+        return;
+      }
+      try {
+        if (!input.value) {
+          const result = await api(endpoint);
+          input.value = result.token || "";
+        }
+        input.type = "text";
+        reveal.textContent = "Hide " + label;
+        copy.disabled = !input.value;
+      } catch (error) { handleError(error); }
+    });
+    copy.addEventListener("click", async () => {
+      if (!input.value) return;
+      await copyText(input.value);
+      notify(label[0].toUpperCase() + label.slice(1) + " copied.", "success");
+    });
+    $("#" + formId).addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const result = await api(endpoint, { method: "PUT", body: { token: input.value } });
+        onConfigured(result.configured);
+        renderServerDetails(state.metrics);
+        renderSecretStatus();
+        notify(label[0].toUpperCase() + label.slice(1) + " saved.", "success");
+      } catch (error) { handleError(error); }
+    });
+    $("#" + generateId).addEventListener("click", async () => {
+      if (!window.confirm("Generate and save a new " + label + "? The previous value will stop working immediately.")) return;
+      try {
+        const result = await api(endpoint + "/generate", { method: "POST", body: {} });
+        input.value = result.token;
+        input.type = "text";
+        reveal.textContent = "Hide " + label;
+        copy.disabled = false;
+        onConfigured(result.configured);
+        renderServerDetails(state.metrics);
+        renderSecretStatus();
+        status.textContent = "New " + label + " generated. Copy it now and keep it somewhere safe.";
+        notify("New " + label + " generated and saved.", "success");
+      } catch (error) { handleError(error); }
+    });
+    $("#" + clearId).addEventListener("click", async () => {
+      if (!window.confirm("Clear the saved " + label + "? An environment-configured value will remain active.")) return;
+      try {
+        const result = await api(endpoint, { method: "DELETE" });
+        input.value = "";
+        input.type = "password";
+        reveal.textContent = "Show current " + label;
+        copy.disabled = true;
+        onConfigured(result.configured);
+        renderServerDetails(state.metrics);
+        renderSecretStatus();
+        notify(result.source === "environment" ? "Saved value cleared; the environment value remains active." : label[0].toUpperCase() + label.slice(1) + " cleared.", "success");
+      } catch (error) { handleError(error); }
+    });
+  }
+  bindSecretControls({
+    endpoint: "/settings/api-token",
+    inputId: "api-token-input",
+    revealId: "api-token-reveal",
+    copyId: "api-token-copy",
+    generateId: "api-token-generate",
+    clearId: "api-token-clear",
+    formId: "api-token-form",
+    statusId: "api-token-status",
+    label: "API token",
+    onConfigured: (configured) => { state.settings.controllerBearerTokenConfigured = configured; },
+  });
+  bindSecretControls({
+    endpoint: "/settings/recovery-token",
+    inputId: "recovery-token-input",
+    revealId: "recovery-token-reveal",
+    copyId: "recovery-token-copy",
+    generateId: "recovery-token-generate",
+    clearId: "recovery-token-clear",
+    formId: "recovery-token-form",
+    statusId: "recovery-token-status",
+    label: "recovery key",
+    onConfigured: (configured) => {
+      state.settings.passwordResetConfigured = configured;
+      if (state.status) state.status.passwordResetConfigured = configured;
+    },
   });
   $("#cloudflared-form").addEventListener("submit", async (event) => {
     event.preventDefault();

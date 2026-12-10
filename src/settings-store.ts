@@ -19,6 +19,9 @@ export interface PortalAccount {
 interface PersistedSettings {
   version: 1;
   publicBaseUrl?: string;
+  apiToken?: string;
+  passwordResetToken?: string;
+  cueTriggerTokens?: Record<string, string>;
   cloudflaredToken?: string;
   cloudflaredHostname?: string;
   cloudflaredAutoStart?: boolean;
@@ -64,6 +67,9 @@ function cloneSettings(settings: PersistedSettings): PersistedSettings {
   return {
     version: 1,
     ...(settings.publicBaseUrl ? { publicBaseUrl: settings.publicBaseUrl } : {}),
+    ...(settings.apiToken ? { apiToken: settings.apiToken } : {}),
+    ...(settings.passwordResetToken ? { passwordResetToken: settings.passwordResetToken } : {}),
+    ...(settings.cueTriggerTokens ? { cueTriggerTokens: { ...settings.cueTriggerTokens } } : {}),
     ...(settings.cloudflaredToken ? { cloudflaredToken: settings.cloudflaredToken } : {}),
     ...(settings.cloudflaredHostname ? { cloudflaredHostname: settings.cloudflaredHostname } : {}),
     ...(settings.cloudflaredAutoStart === undefined ? {} : { cloudflaredAutoStart: settings.cloudflaredAutoStart }),
@@ -92,6 +98,9 @@ function hasSettingsShape(value: unknown): value is PersistedSettings {
   return (
     settings.version === 1 &&
     (settings.publicBaseUrl === undefined || typeof settings.publicBaseUrl === 'string') &&
+    (settings.apiToken === undefined || typeof settings.apiToken === 'string') &&
+    (settings.passwordResetToken === undefined || typeof settings.passwordResetToken === 'string') &&
+    (settings.cueTriggerTokens === undefined || (typeof settings.cueTriggerTokens === 'object' && settings.cueTriggerTokens !== null && !Array.isArray(settings.cueTriggerTokens) && Object.values(settings.cueTriggerTokens).every((token) => typeof token === 'string'))) &&
     (settings.cloudflaredToken === undefined || typeof settings.cloudflaredToken === 'string') &&
     (settings.cloudflaredHostname === undefined || typeof settings.cloudflaredHostname === 'string') &&
     (settings.cloudflaredAutoStart === undefined || typeof settings.cloudflaredAutoStart === 'boolean') &&
@@ -234,6 +243,44 @@ export class SettingsStore {
     };
   }
 
+  getApiToken(): string | undefined {
+    return this.settings.apiToken;
+  }
+
+  async setApiToken(token: string | undefined): Promise<void> {
+    await this.saveSecret('apiToken', token);
+  }
+
+  getPasswordResetToken(): string | undefined {
+    return this.settings.passwordResetToken;
+  }
+
+  async setPasswordResetToken(token: string | undefined): Promise<void> {
+    await this.saveSecret('passwordResetToken', token);
+  }
+
+  getCueTriggerToken(cueId: string): string | undefined {
+    const tokens = this.settings.cueTriggerTokens;
+    return tokens && Object.hasOwn(tokens, cueId) ? tokens[cueId] : undefined;
+  }
+
+  async setCueTriggerToken(cueId: string, token: string | undefined): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    const entries = Object.entries(this.settings.cueTriggerTokens ?? {}).filter(([id]) => id !== cueId);
+    if (token !== undefined) entries.push([cueId, token]);
+    const cueTriggerTokens = Object.fromEntries(entries);
+    this.settings = {
+      ...this.settings,
+      cueTriggerTokens: Object.keys(cueTriggerTokens).length ? cueTriggerTokens : undefined,
+    };
+    try {
+      await this.persist();
+    } catch (error) {
+      this.settings = previous;
+      throw error;
+    }
+  }
+
   async updateCloudflaredSettings(input: {
     token?: string;
     clearToken?: boolean;
@@ -349,6 +396,17 @@ export class SettingsStore {
       ...this.settings,
       portalAccount: { username, passwordSalt, passwordHash },
     };
+    try {
+      await this.persist();
+    } catch (error) {
+      this.settings = previous;
+      throw error;
+    }
+  }
+
+  private async saveSecret(field: 'apiToken' | 'passwordResetToken', secret: string | undefined): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    this.settings = { ...this.settings, [field]: secret || undefined };
     try {
       await this.persist();
     } catch (error) {

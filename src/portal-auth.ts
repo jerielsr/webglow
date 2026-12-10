@@ -17,14 +17,14 @@ export interface PortalSessionStatus {
 export class PortalAuth {
   private readonly sessions = new Map<string, PortalSession>();
 
-  constructor(private readonly settings: SettingsStore, private readonly resetToken?: string) {}
+  constructor(private readonly settings: SettingsStore, private readonly fallbackResetToken?: string) {}
 
   setupRequired(): boolean {
     return !this.settings.hasPortalAccount();
   }
 
   passwordResetConfigured(): boolean {
-    return Boolean(this.resetToken);
+    return Boolean(this.settings.getPasswordResetToken() ?? this.fallbackResetToken);
   }
 
   getSession(sessionId: string | undefined): PortalSessionStatus | undefined {
@@ -61,11 +61,12 @@ export class PortalAuth {
   }
 
   async resetPassword(username: string, resetToken: string, newPassword: string): Promise<void> {
-    if (!this.resetToken) {
+    const expectedToken = this.settings.getPasswordResetToken() ?? this.fallbackResetToken;
+    if (!expectedToken) {
       throw new ApiError(404, 'password_reset_unavailable', 'Password reset has not been configured for this server.');
     }
     const received = Buffer.from(resetToken);
-    const expected = Buffer.from(this.resetToken);
+    const expected = Buffer.from(expectedToken);
     if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
       throw new ApiError(401, 'invalid_reset_token', 'The password reset token is incorrect.');
     }

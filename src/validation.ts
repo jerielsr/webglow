@@ -49,7 +49,7 @@ export interface ChaseInput {
 }
 
 const LIGHT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
-const SCENE_ID_PATTERN = /^\d{1,3}(?:\.\d{1,3})?$/;
+const SCENE_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 const EFFECT_DIRECTIONS = ['forward', 'reverse', 'front-to-back', 'back-to-front', 'diagonal-left', 'diagonal-right', 'center-out', 'edges-in', 'random'] as const;
 
 function asRecord(value: unknown, subject: string): Record<string, unknown> {
@@ -132,7 +132,7 @@ export function validateSceneId(value: unknown): string {
     throw new ApiError(
       400,
       'invalid_scene_id',
-      'Cue numbers must use up to three digits, with an optional decimal part such as 1 or 12.5.',
+      'Cue IDs must be 1 to 64 letters, numbers, dots, underscores, or hyphens.',
       { field: 'id' },
     );
   }
@@ -162,8 +162,14 @@ export function validateName(value: unknown): string {
 }
 
 export function normalizeColor(value: unknown): string {
+  if (Array.isArray(value)) {
+    if (value.length !== 3 || !value.every((channel) => Number.isInteger(channel) && channel >= 0 && channel <= 255)) {
+      throw new ApiError(400, 'invalid_request', 'color as RGB must be an array of three integers from 0 to 255.', { field: 'color' });
+    }
+    return `#${value.map((channel) => (channel as number).toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+  }
   if (typeof value !== 'string') {
-    throw new ApiError(400, 'invalid_request', 'color must be a CSS hex color.', { field: 'color' });
+    throw new ApiError(400, 'invalid_request', 'color must be a CSS hex string or an RGB array [red, green, blue].', { field: 'color' });
   }
 
   const match = value.trim().match(/^#?([0-9a-f]{3}|[0-9a-f]{6})$/i);
@@ -176,6 +182,25 @@ export function normalizeColor(value: unknown): string {
   const hex = match[1].toUpperCase();
   const expanded = hex.length === 3 ? [...hex].map((part) => `${part}${part}`).join('') : hex;
   return `#${expanded}`;
+}
+
+export interface DimmerActionInput {
+  action: 'increase' | 'decrease' | 'toggle' | 'on' | 'off';
+  percent: number;
+  fadeMs: number;
+}
+
+export function validateDimmerAction(value: unknown): DimmerActionInput {
+  const record = asRecord(value, 'The request body');
+  rejectUnknownKeys(record, ['action', 'percent', 'fadeMs']);
+  if (!['increase', 'decrease', 'toggle', 'on', 'off'].includes(record.action as string)) {
+    throw new ApiError(400, 'invalid_request', 'action must be increase, decrease, toggle, on, or off.', { field: 'action' });
+  }
+  return {
+    action: record.action as DimmerActionInput['action'],
+    percent: record.percent === undefined ? 10 : validateBoundedNumber(record.percent, 'percent', 0, 100),
+    fadeMs: record.fadeMs === undefined ? 0 : validateBoundedNumber(record.fadeMs, 'fadeMs', 0, 60_000),
+  };
 }
 
 function validateVisualLayers(value: unknown): VisualEffectLayer[] {

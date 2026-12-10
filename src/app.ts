@@ -32,6 +32,7 @@ import {
   validateCreateScene,
   validateCueStackId,
   validateCreateLight,
+  validateDimmerAction,
   validateLightId,
   validateLightPatch,
   validateName,
@@ -90,6 +91,13 @@ function hasValidToken(value: string | undefined, expected: string): boolean {
   const received = Buffer.from(value);
   const configured = Buffer.from(expected);
   return received.length === configured.length && timingSafeEqual(received, configured);
+}
+
+function validateManagedToken(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{32,256}$/.test(value)) {
+    throw new ApiError(400, 'invalid_request', `${field} must be 32 to 256 URL-safe characters.`, { field });
+  }
+  return value;
 }
 
 function displayPath(lightId: string): string {
@@ -219,6 +227,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   let guestOutboundWebsocketBytes = 0;
   let guestExpiryTimer: NodeJS.Timeout | undefined;
   let activeScalableCueId: string | null = scenes.getActiveScalableCue() ?? null;
+  const activeCueByStack = new Map<string, string>();
   let cueApplyGeneration = 0;
   const followCueTimers = new Map<string, NodeJS.Timeout>();
   const chasePlayback = new Map<string, {
@@ -258,11 +267,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return portalAuth.getSession(request.cookies[SESSION_COOKIE]);
   }
 
-  function requireControllerAccess(request: FastifyRequest): void {
-    if (sessionFor(request)) return;
+  function requirePortalSession(request: FastifyRequest): void {
+    if (!sessionFor(request)) {
+      throw new ApiError(401, 'portal_login_required', 'Sign in to the portal to manage security settings.');
+    }
+  }
+
+  function configuredApiToken(): string | undefined {
+    return settings.getApiToken() ?? config.apiToken;
+  }
+
+  function hasControllerAccess(request: FastifyRequest): boolean {
+    if (sessionFor(request)) return true;
     const token = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
-    if (config.apiToken && hasValidToken(token, config.apiToken)) return;
-    if (settings.hasPortalAccount() || config.apiToken) {
+    const expectedToken = configuredApiToken();
+    return Boolean(expectedToken && hasValidToken(token, expectedToken));
+  }
+
+  function requireControllerAccess(request: FastifyRequest): void {
+    if (hasControllerAccess(request)) return;
+    const expectedToken = configuredApiToken();
+    if (settings.hasPortalAccount() || expectedToken) {
       throw new ApiError(401, 'unauthorized', 'Sign in to the portal or provide a valid Bearer token.');
     }
   }
@@ -534,7 +559,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         return [update.id, preview] as const;
       }));
       try {
-        await dmxOutput.apply(allLights.map((light) => previewById.get(light.id) ?? light), dmxProfiles.list());
+        await dmxOutput.apply(allLights.map((light) => previewById.get(light.id) ?? light), dmxProfiles.list(), allLights);
         lastDmxOutputWarning = undefined;
       } catch (error) {
         // DMX is an optional output. Keep the logical programmer and browser
@@ -552,6 +577,32 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       })),
       synchronizedAt,
     );
+  }
+
+  async function applyDimmerAction(targetIds: 'all' | string[], input: ReturnType<typeof validateDimmerAction>): Promise<{ lights: LightResource[]; count: number }> {
+    const available = targetIds === 'all'
+      ? await store.list()
+      : await Promise.all(targetIds.map((id) => store.get(id)));
+    const missing = targetIds === 'all' ? [] : targetIds.filter((_, index) => !available[index]);
+    if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more selected lights do not exist.', { ids: missing });
+    const lights = (targetIds === 'all' ? available : available as LightResource[]).filter((light): light is LightResource => Boolean(light));
+    const updates = lights.map((light) => {
+      const patch: LightPatch = { fadeMs: input.fadeMs };
+      if (input.action === 'increase') patch.brightness = Math.min(100, light.state.brightness + input.percent);
+      else if (input.action === 'decrease') patch.brightness = Math.max(0, light.state.brightness - input.percent);
+      else if (input.action === 'toggle') patch.on = !light.state.on;
+      else patch.on = input.action === 'on';
+      return { id: light.id, patch };
+    });
+    const updated = updates.length ? await updateLights(updates) : [];
+    await recordHistory({
+      action: 'Dimmer control',
+      summary: input.action === 'increase' || input.action === 'decrease'
+        ? `${input.action === 'increase' ? 'Raised' : 'Lowered'} ${updated.length} dimmer${updated.length === 1 ? '' : 's'} by ${input.percent}%`
+        : `${input.action === 'toggle' ? 'Toggled' : input.action === 'on' ? 'Turned on' : 'Turned off'} ${updated.length} fixture${updated.length === 1 ? '' : 's'}`,
+      fixtureIds: updated.map((light) => light.id),
+    });
+    return { lights: updated, count: updated.length };
   }
 
   async function applyActiveScalableCue(): Promise<void> {
@@ -633,6 +684,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (previousFollow) clearTimeout(previousFollow);
     followCueTimers.delete(scene.stackId);
     const { lights, targetIds } = await applyCueOutput(scene);
+    activeCueByStack.set(scene.stackId, scene.id);
     activeScalableCueId = (scene.ids === 'all' || scene.ids === 'guests') && scene.scaleEffect ? scene.id : null;
     await scenes.setActiveScalableCue(activeScalableCueId ?? undefined);
     await recordHistory({ action: source === 'follow' ? 'Cue follow' : 'Cue GO', summary: 'Ran Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
@@ -648,6 +700,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       followCueTimers.set(scene.stackId, timer);
     }
     return lights;
+  }
+
+  async function stepCueStack(stackIdValue: unknown, direction: 1 | -1) {
+    const stackId = validateCueStackId(stackIdValue);
+    const stack = (await scenes.listStacks()).find((candidate) => candidate.id === stackId);
+    if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+    const cues = (await scenes.list()).filter((scene) => scene.stackId === stackId);
+    if (!cues.length) throw new ApiError(409, 'cue_stack_empty', 'Record or move a cue into this stack before using GO or Back.');
+    const cueById = new Map(cues.map((scene) => [scene.id, scene]));
+    const ordered = [
+      ...stack.cueOrder.flatMap((id) => cueById.has(id) ? [cueById.get(id)!] : []),
+      ...cues.filter((scene) => !stack.cueOrder.includes(scene.id)),
+    ];
+    const activeId = activeCueByStack.get(stackId);
+    const activeIndex = ordered.findIndex((scene) => scene.id === activeId);
+    const targetIndex = activeIndex < 0
+      ? direction > 0 ? 0 : ordered.length - 1
+      : Math.max(0, Math.min(ordered.length - 1, activeIndex + direction));
+    const scene = ordered[targetIndex];
+    const lights = await executeCue(scene);
+    return { scene, lights, count: lights.length, index: targetIndex, total: ordered.length };
   }
 
   async function ensureValidCueFollow(cueId: string, followCueId?: string): Promise<void> {
@@ -1165,7 +1238,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     portalPath: '/',
     setupPath: '/setup',
     portalAuthentication: 'username-password-session',
-    controllerBearerTokenConfigured: Boolean(config.apiToken),
+    controllerBearerTokenConfigured: Boolean(configuredApiToken()),
     capabilities: {
       patterns: [...PATTERNS],
       effectDirections: ['forward', 'reverse', 'front-to-back', 'back-to-front', 'diagonal-left', 'diagonal-right', 'center-out', 'edges-in', 'random'],
@@ -1177,6 +1250,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       timecodeRates: ['23.976', '24', '25', '29.97df', '29.97ndf', '30'],
       timecodeInput: 'microphone LTC',
       brightness: { minimum: 0, maximum: 100, unit: 'rendered-percent' },
+      dimmerActions: ['increase', 'decrease', 'toggle', 'on', 'off'],
+      colorInputs: ['hex', 'rgb-array'],
+      cueStackTransport: ['go', 'back'],
+      savedChaseTransport: ['go', 'pause', 'stop', 'reverse', 'next', 'previous', 'speed-up', 'slow-down', 'tap', 'flash', 'release'],
+      savedOneShotHits: true,
       fadeMs: { minimum: 0, maximum: 60_000 },
       synchronizedEffects: 'shared effect clock and WLED timebase',
       realtime: 'websocket',
@@ -1249,6 +1327,77 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return reply.status(204).send();
   });
 
+  app.get('/api/v1/settings/api-token', async (request, reply) => {
+    requirePortalSession(request);
+    const savedToken = settings.getApiToken();
+    const token = savedToken ?? config.apiToken;
+    return reply.header('Cache-Control', 'no-store').send({
+      configured: Boolean(token),
+      token: token ?? '',
+      source: savedToken ? 'settings' : config.apiToken ? 'environment' : 'none',
+    });
+  });
+
+  app.put<{ Body: unknown }>('/api/v1/settings/api-token', async (request, reply) => {
+    requirePortalSession(request);
+    const body = asRecord(request.body, 'The API token settings');
+    rejectKeys(body, ['token']);
+    await settings.setApiToken(validateManagedToken(body.token, 'token'));
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, source: 'settings' });
+  });
+
+  app.post('/api/v1/settings/api-token/generate', async (request, reply) => {
+    requirePortalSession(request);
+    const token = randomBytes(32).toString('hex');
+    await settings.setApiToken(token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token, source: 'settings' });
+  });
+
+  app.delete('/api/v1/settings/api-token', async (request, reply) => {
+    requirePortalSession(request);
+    await settings.setApiToken(undefined);
+    return reply.header('Cache-Control', 'no-store').send({
+      configured: Boolean(config.apiToken),
+      source: config.apiToken ? 'environment' : 'none',
+    });
+  });
+
+  app.get('/api/v1/settings/recovery-token', async (request, reply) => {
+    requirePortalSession(request);
+    const savedToken = settings.getPasswordResetToken();
+    const token = savedToken ?? config.passwordResetToken;
+    return reply.header('Cache-Control', 'no-store').send({
+      configured: Boolean(token),
+      token: token ?? '',
+      source: savedToken ? 'settings' : config.passwordResetToken ? 'environment' : 'none',
+    });
+  });
+
+  app.put<{ Body: unknown }>('/api/v1/settings/recovery-token', async (request, reply) => {
+    requirePortalSession(request);
+    const body = asRecord(request.body, 'The password recovery settings');
+    rejectKeys(body, ['token']);
+    await settings.setPasswordResetToken(validateManagedToken(body.token, 'token'));
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, source: 'settings' });
+  });
+
+  app.post('/api/v1/settings/recovery-token/generate', async (request, reply) => {
+    requirePortalSession(request);
+    const token = randomBytes(32).toString('hex');
+    await settings.setPasswordResetToken(token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token, source: 'settings' });
+  });
+
+  app.delete('/api/v1/settings/recovery-token', async (request, reply) => {
+    requirePortalSession(request);
+    await settings.setPasswordResetToken(undefined);
+    const configured = portalAuth.passwordResetConfigured();
+    return reply.header('Cache-Control', 'no-store').send({
+      configured,
+      source: config.passwordResetToken ? 'environment' : 'none',
+    });
+  });
+
   app.get('/api/v1/settings', async (request) => {
     requireControllerAccess(request);
     const publicSettings = settings.getPublicSettings();
@@ -1264,7 +1413,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return {
       ...publicSettings,
       publicBaseUrl: publicBaseUrl(request),
-      controllerBearerTokenConfigured: Boolean(config.apiToken),
+      controllerBearerTokenConfigured: Boolean(configuredApiToken()),
       passwordResetConfigured: portalAuth.passwordResetConfigured(),
       server: {
         port: config.port,
@@ -2536,6 +2685,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return light;
   });
 
+  app.post<{ Params: { lightId: string }; Body: unknown }>('/api/v1/lights/:lightId/dimmer', async (request) => {
+    requireControllerAccess(request);
+    const id = validateLightId(request.params.lightId);
+    const input = validateDimmerAction(request.body);
+    const result = await applyDimmerAction([id], input);
+    return { light: result.lights[0], count: result.count };
+  });
+
   app.post<{ Params: { lightId: string } }>('/api/v1/lights/:lightId/wled/refresh', async (request) => {
     requireControllerAccess(request);
     const id = validateLightId(request.params.lightId);
@@ -2579,6 +2736,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     })));
     await recordHistory({ action: 'Batch programmer', summary: 'Updated ' + lights.length + ' fixture' + (lights.length === 1 ? '' : 's'), fixtureIds: orderedTargetIds, detail: Object.keys(input.state).filter((key) => key !== 'expectedRevision').join(', ') });
     return { lights, count: lights.length };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/lights/dimmer', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The request body');
+    rejectKeys(body, ['ids', 'action', 'percent', 'fadeMs']);
+    const input = validateDimmerAction({ action: body.action, percent: body.percent, fadeMs: body.fadeMs });
+    const ids = body.ids === undefined ? 'all' : validateBatchLightPatch({ ids: body.ids, state: { on: true } }).ids;
+    return applyDimmerAction(ids, input);
   });
 
   app.get('/api/v1/fixture-groups', async (request) => {
@@ -2664,6 +2830,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { group, lights, count: lights.length };
   });
 
+  app.post<{ Params: { groupId: string }; Body: unknown }>('/api/v1/fixture-groups/:groupId/dimmer', async (request) => {
+    requireControllerAccess(request);
+    const groupId = request.params.groupId;
+    if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
+    const group = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
+    if (!group.fixtureIds.length) throw new ApiError(409, 'fixture_group_empty', 'This fixture group has no remaining fixtures.');
+    return { group, ...await applyDimmerAction(group.fixtureIds, validateDimmerAction(request.body)) };
+  });
+
   app.post<{ Body: unknown }>('/api/v1/lights/chase', async (request) => {
     requireControllerAccess(request);
     const input = validateChase(request.body);
@@ -2733,6 +2909,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const stack = await scenes.removeStack(validateCueStackId(request.params.stackId));
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+    activeCueByStack.delete(stack.id);
     await timecode.removeStack(stack.id);
     await scenes.pruneStackTimelineEvents((event) => event.type !== 'stack' || event.stackId !== stack.id, stack.id);
     await recordHistory({ action: 'Cue stack delete', summary: 'Deleted cue stack ' + stack.name, fixtureIds: [] });
@@ -2750,6 +2927,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const stack = await scenes.reorderCues(stackId, ids);
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
     return { stack };
+  });
+
+  app.post<{ Params: { stackId: string } }>('/api/v1/cue-stacks/:stackId/go', async (request) => {
+    requireControllerAccess(request);
+    return stepCueStack(request.params.stackId, 1);
+  });
+
+  app.post<{ Params: { stackId: string } }>('/api/v1/cue-stacks/:stackId/back', async (request) => {
+    requireControllerAccess(request);
+    return stepCueStack(request.params.stackId, -1);
   });
 
   app.put<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId/timeline', async (request) => {
@@ -2832,6 +3019,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return reply.status(201).send({ scene });
   });
 
+  app.get<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const id = validateSceneId(request.params.sceneId);
+    if (!await scenes.get(id)) throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
+    const token = settings.getCueTriggerToken(id);
+    return reply.header('Cache-Control', 'no-store').send({ configured: Boolean(token), token: token ?? '' });
+  });
+
+  app.post<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const id = validateSceneId(request.params.sceneId);
+    if (!await scenes.get(id)) throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
+    const token = randomBytes(32).toString('hex');
+    await settings.setCueTriggerToken(id, token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token });
+  });
+
+  app.delete<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const id = validateSceneId(request.params.sceneId);
+    if (!await scenes.get(id)) throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
+    await settings.setCueTriggerToken(id, undefined);
+    return reply.status(204).header('Cache-Control', 'no-store').send();
+  });
+
   app.patch<{ Params: { sceneId: string }; Body: unknown }>('/api/v1/scenes/:sceneId', async (request) => {
     requireControllerAccess(request);
     const id = validateSceneId(request.params.sceneId);
@@ -2849,9 +3061,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { scene };
   });
 
-  app.post<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/go', async (request) => {
-    requireControllerAccess(request);
+  app.post<{ Params: { sceneId: string }; Body: unknown }>('/api/v1/scenes/:sceneId/go', async (request) => {
     const id = validateSceneId(request.params.sceneId);
+    const controllerAuthorized = hasControllerAccess(request);
+    if (!controllerAuthorized && (settings.hasPortalAccount() || configuredApiToken())) {
+      const body = request.body === undefined ? {} : asRecord(request.body, 'The cue trigger request');
+      rejectKeys(body, ['triggerToken']);
+      const triggerToken = body.triggerToken === undefined ? undefined : validateManagedToken(body.triggerToken, 'triggerToken');
+      const expectedToken = settings.getCueTriggerToken(id);
+      if (!expectedToken || !triggerToken || !hasValidToken(triggerToken, expectedToken)) {
+        throw new ApiError(401, 'unauthorized', 'Sign in, provide a valid Bearer token, or provide this cue’s FreeShow trigger key.');
+      }
+    }
     const scene = await scenes.get(id);
     if (!scene) {
       throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
@@ -2879,6 +3100,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
     }
     if (activeScalableCueId === scene.id) activeScalableCueId = null;
+    if (activeCueByStack.get(scene.stackId) === scene.id) activeCueByStack.delete(scene.stackId);
+    await settings.setCueTriggerToken(id, undefined);
     await timecode.removeCue(scene.id);
     await recordHistory({ action: 'Cue delete', summary: 'Deleted Cue ' + scene.id, fixtureIds: typeof scene.ids === 'string' ? [] : scene.ids });
     return reply.status(204).send();

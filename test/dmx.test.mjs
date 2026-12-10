@@ -76,6 +76,43 @@ test('uDMX sends only the patched range with the documented vendor request', asy
   await output.close();
 });
 
+test('uDMX fades cue color changes over fadeMs', async () => {
+  const calls = [];
+  let opened = false;
+  let now = 10_000;
+  const device = {
+    get opened() { return opened; },
+    async open() { opened = true; },
+    async close() { opened = false; },
+    async controlTransferOut(setup, data) {
+      calls.push({ setup, data: [...data] });
+      return { status: 'ok', bytesWritten: data.byteLength };
+    },
+  };
+  const output = new UdmxOutput(async () => device, () => now, 100_000);
+  const initial = makeLight({ state: { ...makeLight().state, brightness: 100, color: '#FF0000' } });
+  const target = makeLight({ state: { ...initial.state, color: '#0000FF', fadeMs: 1_000 } });
+
+  try {
+    await output.apply([initial], [STAIRVILLE_LED_PAR_64_PROFILE]);
+    assert.deepEqual(calls.at(-1).data.slice(1, 4), [255, 0, 0]);
+
+    now += 10;
+    await output.apply([target], [STAIRVILLE_LED_PAR_64_PROFILE], [initial]);
+    assert.deepEqual(calls.at(-1).data.slice(1, 4), [255, 0, 0]);
+
+    now += 500;
+    await output.apply([target], [STAIRVILLE_LED_PAR_64_PROFILE], [target]);
+    assert.deepEqual(calls.at(-1).data.slice(1, 4), [128, 0, 128]);
+
+    now += 500;
+    await output.apply([target], [STAIRVILLE_LED_PAR_64_PROFILE], [target]);
+    assert.deepEqual(calls.at(-1).data.slice(1, 4), [0, 0, 255]);
+  } finally {
+    await output.close();
+  }
+});
+
 test('DMX effects render a shared timebase with per-fixture phase into colour channels', () => {
   const base = makeLight();
   const ramp = makeLight({ state: { ...base.state, pattern: 'ramp-up', speed: 0, patternStartedAt: 0, phaseOffset: 0 } });

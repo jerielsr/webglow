@@ -73,12 +73,12 @@ function hasStackShape(value: unknown): value is CueStackResource {
 }
 
 function sortScenes(left: SceneResource, right: SceneResource): number {
-  const leftNumber = Number(left.id);
-  const rightNumber = Number(right.id);
-  if (leftNumber !== rightNumber) {
-    return leftNumber - rightNumber;
-  }
-  return left.id.localeCompare(right.id);
+  const numericCueId = /^\d{1,3}(?:\.\d{1,3})?$/;
+  const leftIsNumeric = numericCueId.test(left.id);
+  const rightIsNumeric = numericCueId.test(right.id);
+  if (leftIsNumeric && rightIsNumeric) return Number(left.id) - Number(right.id) || left.id.localeCompare(right.id);
+  if (leftIsNumeric !== rightIsNumeric) return leftIsNumeric ? -1 : 1;
+  return left.id.localeCompare(right.id, undefined, { numeric: true, sensitivity: 'base' });
 }
 
 export class SceneStore {

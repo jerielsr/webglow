@@ -208,6 +208,12 @@ export async function findUdmxDevice(discovery: DmxUsbDiscovery = defaultUsb): P
   return device ? device as DmxUsbDevice : undefined;
 }
 
+interface DmxFadeTransition {
+  from: { on: boolean; brightness: number; color: string };
+  startedAt: number;
+  durationMs: number;
+}
+
 export class UdmxOutput {
   private device?: DmxUsbDevice;
   private lastError?: string;
@@ -216,10 +222,15 @@ export class UdmxOutput {
   private writeQueue: Promise<void> = Promise.resolve();
   private currentLights: LightResource[] = [];
   private currentProfiles: DmxFixtureProfile[] = [];
+  private readonly fadeTransitions = new Map<string, DmxFadeTransition>();
   private animationTimer?: ReturnType<typeof setInterval>;
   private animationWritePending = false;
 
-  constructor(private readonly findDevice: DmxUsbProvider = async () => await findUdmxDevice()) {}
+  constructor(
+    private readonly findDevice: DmxUsbProvider = async () => await findUdmxDevice(),
+    private readonly now: () => number = Date.now,
+    private readonly frameIntervalMs = DMX_EFFECT_FRAME_INTERVAL_MS,
+  ) {}
 
   async status(): Promise<{ connected: boolean; device: string; vendorId: string; productId: string; lastError?: string }> {
     try {
@@ -233,21 +244,56 @@ export class UdmxOutput {
     }
   }
 
-  async apply(lights: LightResource[], profiles: DmxFixtureProfile[]): Promise<void> {
+  async apply(lights: LightResource[], profiles: DmxFixtureProfile[], previousLights: LightResource[] = this.currentLights): Promise<void> {
+    const previousById = new Map(this.currentLights.map((light) => [light.id, light]));
+    for (const light of previousLights) previousById.set(light.id, light);
+    const nextDmxIds = new Set(lights.filter((light) => light.kind === 'dmx' && light.dmx).map((light) => light.id));
+    const now = this.now();
+    for (const id of this.fadeTransitions.keys()) {
+      if (!nextDmxIds.has(id)) this.fadeTransitions.delete(id);
+    }
+    for (const light of lights) {
+      if (light.kind !== 'dmx' || !light.dmx) continue;
+      const previous = previousById.get(light.id);
+      if (!previous || previous.kind !== 'dmx') {
+        this.fadeTransitions.delete(light.id);
+        continue;
+      }
+      const current = this.applyFadeTransition(previous, now).state;
+      const visualChanged = previous.state.on !== light.state.on ||
+        previous.state.brightness !== light.state.brightness || previous.state.color !== light.state.color;
+      const activeTransition = this.fadeTransitions.has(light.id);
+      const fadeChanged = previous.state.fadeMs !== light.state.fadeMs;
+      if (visualChanged || (activeTransition && fadeChanged)) {
+        if (light.state.fadeMs > 0) {
+          this.fadeTransitions.set(light.id, {
+            from: { on: current.on, brightness: current.brightness, color: current.color },
+            startedAt: now,
+            durationMs: light.state.fadeMs,
+          });
+        } else {
+          this.fadeTransitions.delete(light.id);
+        }
+      } else if (light.state.fadeMs === 0) {
+        this.fadeTransitions.delete(light.id);
+      }
+    }
     this.currentLights = structuredClone(lights);
     this.currentProfiles = structuredClone(profiles);
     const dmxLights = this.currentLights.filter((light) => light.kind === 'dmx' && light.dmx);
     const hasAnimatedFixture = dmxLights.some((light) => light.state.on && light.state.pattern !== 'solid');
-    if (!hasAnimatedFixture) this.stopAnimationTimer();
+    if (!hasAnimatedFixture && this.fadeTransitions.size === 0) this.stopAnimationTimer();
     if (!dmxLights.length && !this.hasSentFrame) return;
     await this.writeCurrentFrame();
-    if (hasAnimatedFixture) this.updateAnimationTimer();
+    this.updateAnimationTimer();
   }
 
   private async writeCurrentFrame(): Promise<void> {
     const channelCount = Math.max(this.lastSentChannelCount, dmxUniverseLength(this.currentLights, this.currentProfiles));
     if (!channelCount && !this.hasSentFrame) return;
-    const frame = buildDmxUniverse(this.currentLights, this.currentProfiles, Date.now()).subarray(0, channelCount);
+    const now = this.now();
+    const renderedLights = this.currentLights.map((light) => this.applyFadeTransition(light, now));
+    const frame = buildDmxUniverse(renderedLights, this.currentProfiles, now).subarray(0, channelCount);
     const write = async () => {
       try {
         const device = this.device ?? await this.findDevice();
@@ -275,11 +321,34 @@ export class UdmxOutput {
     };
     this.writeQueue = this.writeQueue.then(write, write);
     await this.writeQueue;
+    this.updateAnimationTimer();
+  }
+
+  private applyFadeTransition(light: LightResource, now: number): LightResource {
+    const transition = this.fadeTransitions.get(light.id);
+    if (!transition || light.kind !== 'dmx') return light;
+    const progress = Math.min(1, Math.max(0, (now - transition.startedAt) / transition.durationMs));
+    if (progress >= 1) {
+      this.fadeTransitions.delete(light.id);
+      return light;
+    }
+    const fromBrightness = transition.from.on ? transition.from.brightness : 0;
+    const toBrightness = light.state.on ? light.state.brightness : 0;
+    const brightness = fromBrightness + (toBrightness - fromBrightness) * progress;
+    return {
+      ...light,
+      state: {
+        ...light.state,
+        on: brightness > 0,
+        brightness,
+        color: hexFromRgb(mixRgb(rgbValues(transition.from.color), rgbValues(light.state.color), progress)),
+      },
+    };
   }
 
   private updateAnimationTimer(): void {
     const hasAnimatedFixture = this.currentLights.some((light) => light.kind === 'dmx' && light.state.on && light.state.pattern !== 'solid');
-    if (!hasAnimatedFixture) {
+    if (!hasAnimatedFixture && this.fadeTransitions.size === 0) {
       this.stopAnimationTimer();
       return;
     }
@@ -290,7 +359,7 @@ export class UdmxOutput {
       void this.writeCurrentFrame()
         .catch(() => this.stopAnimationTimer())
         .finally(() => { this.animationWritePending = false; });
-    }, DMX_EFFECT_FRAME_INTERVAL_MS);
+    }, this.frameIntervalMs);
     this.animationTimer.unref?.();
   }
 
@@ -301,6 +370,7 @@ export class UdmxOutput {
 
   async close(): Promise<void> {
     this.stopAnimationTimer();
+    this.fadeTransitions.clear();
     await this.writeQueue.catch(() => undefined);
     const device = this.device;
     this.device = undefined;
@@ -413,6 +483,10 @@ function sampleDmxEffect(state: LightResource['state'], now: number): DmxEffectS
 
 function mixRgb(from: [number, number, number], to: [number, number, number], progress: number): [number, number, number] {
   return from.map((value, index) => Math.round(value + (to[index] - value) * progress)) as [number, number, number];
+}
+
+function hexFromRgb([red, green, blue]: [number, number, number]): string {
+  return '#' + [red, green, blue].map((value) => Math.max(0, Math.min(255, value)).toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 
 function rgbToHue([redByte, greenByte, blueByte]: [number, number, number]): number {

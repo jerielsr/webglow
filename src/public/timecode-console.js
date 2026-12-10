@@ -2696,6 +2696,7 @@ export class TimecodeConsole {
       const row = element("article", "effect-list-row");
       row.draggable = true;
       row.addEventListener("dragstart", (event) => {
+        if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
         event.dataTransfer?.setData("application/x-webglow-chase", chase.id);
         event.dataTransfer?.setData("text/plain", chase.id);
         if (event.dataTransfer) event.dataTransfer.effectAllowed = "copy";
@@ -2710,6 +2711,8 @@ export class TimecodeConsole {
         control.dataset.chaseAction = action;
         controls.append(control);
       });
+      const apiControl = window.webglowApiCallControl?.("Chase · " + chase.name, "POST", "/chases/" + encodeURIComponent(chase.id) + "/control", { action: "go" });
+      if (apiControl) controls.append(apiControl);
       row.append(details, controls);
       root.append(row);
     });
@@ -2853,6 +2856,7 @@ export class TimecodeConsole {
       const row = element("article", "effect-list-row");
       row.draggable = true;
       row.addEventListener("dragstart", (event) => {
+        if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
         event.dataTransfer?.setData("application/x-webglow-hit", hit.id);
         event.dataTransfer?.setData("text/plain", hit.id);
         if (event.dataTransfer) event.dataTransfer.effectAllowed = "copy";
@@ -2867,6 +2871,8 @@ export class TimecodeConsole {
         control.dataset.hitAction = action;
         controls.append(control);
       });
+      const apiControl = window.webglowApiCallControl?.("Hit · " + hit.name, "POST", "/hits/" + encodeURIComponent(hit.id) + "/trigger");
+      if (apiControl) controls.append(apiControl);
       row.append(details, controls);
       root.append(row);
     });

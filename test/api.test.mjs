@@ -289,6 +289,107 @@ test('protects control routes when WEBGLOW_API_TOKEN is configured', async () =>
   );
 });
 
+test('manages API bearer tokens only through an authenticated portal session', async () => {
+  await withApp(
+    async (app) => {
+      const hiddenFromBearerClients = await app.inject({
+        method: 'GET',
+        url: '/api/v1/settings/api-token',
+        headers: { authorization: 'Bearer environment-token' },
+      });
+      assert.equal(hiddenFromBearerClients.statusCode, 401);
+      const generateWithoutSession = await app.inject({
+        method: 'POST',
+        url: '/api/v1/settings/api-token/generate',
+        headers: { authorization: 'Bearer environment-token' },
+        payload: {},
+      });
+      assert.equal(generateWithoutSession.statusCode, 401);
+
+      const account = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/setup',
+        payload: { username: 'token-admin', password: 'a-long-test-password' },
+      });
+      const cookieHeader = Array.isArray(account.headers['set-cookie'])
+        ? account.headers['set-cookie'][0]
+        : account.headers['set-cookie'];
+      const sessionCookie = cookieHeader.split(';')[0];
+
+      const current = await app.inject({
+        method: 'GET',
+        url: '/api/v1/settings/api-token',
+        headers: { cookie: sessionCookie },
+      });
+      assert.equal(current.statusCode, 200);
+      assert.equal(current.headers['cache-control'], 'no-store');
+      assert.equal(current.json().token, 'environment-token');
+      assert.equal(current.json().source, 'environment');
+
+      const ordinarySettings = await app.inject({
+        method: 'GET',
+        url: '/api/v1/settings',
+        headers: { cookie: sessionCookie },
+      });
+      assert.doesNotMatch(JSON.stringify(ordinarySettings.json()), /environment-token/);
+
+      const savedToken = 'saved-' + 'A'.repeat(58);
+      const updated = await app.inject({
+        method: 'PUT',
+        url: '/api/v1/settings/api-token',
+        headers: { cookie: sessionCookie },
+        payload: { token: savedToken },
+      });
+      assert.equal(updated.statusCode, 200);
+      assert.doesNotMatch(JSON.stringify(updated.json()), new RegExp(savedToken));
+      const settingsAfterUpdate = await app.inject({
+        method: 'GET',
+        url: '/api/v1/settings',
+        headers: { cookie: sessionCookie },
+      });
+      assert.doesNotMatch(JSON.stringify(settingsAfterUpdate.json()), new RegExp(savedToken));
+
+      const oldTokenAccess = await app.inject({
+        method: 'GET',
+        url: '/api/v1/lights',
+        headers: { authorization: 'Bearer environment-token' },
+      });
+      assert.equal(oldTokenAccess.statusCode, 401);
+      const newTokenAccess = await app.inject({
+        method: 'GET',
+        url: '/api/v1/lights',
+        headers: { authorization: `Bearer ${savedToken}` },
+      });
+      assert.equal(newTokenAccess.statusCode, 200);
+
+      const generated = await app.inject({
+        method: 'POST',
+        url: '/api/v1/settings/api-token/generate',
+        headers: { cookie: sessionCookie },
+        payload: {},
+      });
+      assert.equal(generated.statusCode, 200);
+      assert.match(generated.json().token, /^[a-f0-9]{64}$/);
+      assert.equal(generated.headers['cache-control'], 'no-store');
+
+      const cleared = await app.inject({
+        method: 'DELETE',
+        url: '/api/v1/settings/api-token',
+        headers: { cookie: sessionCookie },
+      });
+      assert.equal(cleared.statusCode, 200);
+      assert.equal(cleared.json().source, 'environment');
+      const fallbackAccess = await app.inject({
+        method: 'GET',
+        url: '/api/v1/lights',
+        headers: { authorization: 'Bearer environment-token' },
+      });
+      assert.equal(fallbackAccess.statusCode, 200);
+    },
+    { apiToken: 'environment-token' },
+  );
+});
+
 test('uses a portal session for protected management and persists display settings', async () => {
   await withApp(
     async (app, directory) => {
@@ -629,6 +730,14 @@ test('records, plays, and deletes persistent console cues', async () => {
     assert.equal(record.statusCode, 201);
     assert.equal(record.json().scene.name, 'Ocean look');
 
+    const fadeUpdate = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/scenes/1.5',
+      payload: { state: { fadeMs: 1500 } },
+    });
+    assert.equal(fadeUpdate.statusCode, 200);
+    assert.equal(fadeUpdate.json().scene.state.fadeMs, 1500);
+
     const listed = await app.inject({ method: 'GET', url: '/api/v1/scenes' });
     assert.equal(listed.statusCode, 200);
     assert.equal(listed.json().scenes.length, 1);
@@ -636,6 +745,7 @@ test('records, plays, and deletes persistent console cues', async () => {
     const go = await app.inject({ method: 'POST', url: '/api/v1/scenes/1.5/go' });
     assert.equal(go.statusCode, 200);
     assert.equal(go.json().count, 2);
+    assert.ok(go.json().lights.every((light) => light.state.fadeMs === 1500));
     assert.ok(go.json().lights.every((light) => light.state.color === '#0077CC' && light.state.pattern === 'breathe'));
 
     const duplicate = await app.inject({
@@ -649,6 +759,94 @@ test('records, plays, and deletes persistent console cues', async () => {
     assert.equal(deleted.statusCode, 204);
     const gone = await app.inject({ method: 'POST', url: '/api/v1/scenes/1.5/go' });
     assert.equal(gone.statusCode, 404);
+  });
+});
+
+test('triggers and deletes cues with nonnumeric IDs', async () => {
+  await withApp(async (app) => {
+    await app.inject({ method: 'POST', url: '/api/v1/lights', payload: { id: 'string-cue-target' } });
+    const cueId = 'cue-3f1b9c84-2f61-4a70-a955-15a2c8e8bb7d';
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes',
+      payload: { id: cueId, name: 'Imported cue', ids: ['string-cue-target'], state: { on: true, color: '#168BFF' } },
+    });
+    assert.equal(created.statusCode, 201);
+    assert.equal(created.json().scene.id, cueId);
+
+    const trigger = await app.inject({ method: 'POST', url: `/api/v1/scenes/${encodeURIComponent(cueId)}/go` });
+    assert.equal(trigger.statusCode, 200);
+    assert.equal(trigger.json().scene.id, cueId);
+
+    const deleted = await app.inject({ method: 'DELETE', url: `/api/v1/scenes/${encodeURIComponent(cueId)}` });
+    assert.equal(deleted.statusCode, 204);
+    const gone = await app.inject({ method: 'POST', url: `/api/v1/scenes/${encodeURIComponent(cueId)}/go` });
+    assert.equal(gone.statusCode, 404);
+  });
+});
+
+test('FreeShow cue trigger keys are portal-managed and scoped to one cue', async () => {
+  await withApp(async (app) => {
+    const account = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/setup',
+      payload: { username: 'freeshow-admin', password: 'a-long-test-password' },
+    });
+    const cookieHeader = Array.isArray(account.headers['set-cookie'])
+      ? account.headers['set-cookie'][0]
+      : account.headers['set-cookie'];
+    const sessionCookie = cookieHeader.split(';')[0];
+
+    await app.inject({ method: 'POST', url: '/api/v1/lights', headers: { cookie: sessionCookie }, payload: { id: 'freeshow-target' } });
+    for (const id of ['6', '7']) {
+      const created = await app.inject({
+        method: 'POST',
+        url: '/api/v1/scenes',
+        headers: { cookie: sessionCookie },
+        payload: { id, name: 'Cue ' + id, ids: ['freeshow-target'], state: { on: true, color: '#168BFF' } },
+      });
+      assert.equal(created.statusCode, 201);
+    }
+
+    const withoutKey = await app.inject({ method: 'POST', url: '/api/v1/scenes/6/go' });
+    assert.equal(withoutKey.statusCode, 401);
+    const keyResponse = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes/6/trigger-token',
+      headers: { cookie: sessionCookie },
+      payload: {},
+    });
+    assert.equal(keyResponse.statusCode, 200);
+    assert.equal(keyResponse.headers['cache-control'], 'no-store');
+    assert.match(keyResponse.json().token, /^[a-f0-9]{64}$/);
+
+    const scenes = await app.inject({ method: 'GET', url: '/api/v1/scenes', headers: { cookie: sessionCookie } });
+    assert.doesNotMatch(JSON.stringify(scenes.json()), new RegExp(keyResponse.json().token));
+    const wrongCue = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes/7/go',
+      payload: { triggerToken: keyResponse.json().token },
+    });
+    assert.equal(wrongCue.statusCode, 401);
+    const triggered = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes/6/go',
+      payload: { triggerToken: keyResponse.json().token },
+    });
+    assert.equal(triggered.statusCode, 200);
+
+    const revoked = await app.inject({
+      method: 'DELETE',
+      url: '/api/v1/scenes/6/trigger-token',
+      headers: { cookie: sessionCookie },
+    });
+    assert.equal(revoked.statusCode, 204);
+    const rejectedAfterRevoke = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes/6/go',
+      payload: { triggerToken: keyResponse.json().token },
+    });
+    assert.equal(rejectedAfterRevoke.statusCode, 401);
   });
 });
 
@@ -685,6 +883,64 @@ test('resets portal access using the configured recovery token', async () => {
     },
     { passwordResetToken: 'recovery-token' },
   );
+});
+
+test('configures a recovery key in Settings and uses it for forgot-password reset', async () => {
+  await withApp(async (app) => {
+    const created = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/setup',
+      payload: { username: 'recovery-user', password: 'an-initial-password' },
+    });
+    const cookieHeader = Array.isArray(created.headers['set-cookie'])
+      ? created.headers['set-cookie'][0]
+      : created.headers['set-cookie'];
+    const sessionCookie = cookieHeader.split(';')[0];
+
+    const before = await app.inject({ method: 'GET', url: '/api/v1/auth/status' });
+    assert.equal(before.json().passwordResetConfigured, false);
+    const unauthorized = await app.inject({ method: 'GET', url: '/api/v1/settings/recovery-token' });
+    assert.equal(unauthorized.statusCode, 401);
+
+    const recoveryKey = 'recovery-' + 'K'.repeat(56);
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/settings/recovery-token',
+      headers: { cookie: sessionCookie },
+      payload: { token: recoveryKey },
+    });
+    assert.equal(saved.statusCode, 200);
+    assert.equal(saved.json().configured, true);
+
+    const configured = await app.inject({ method: 'GET', url: '/api/v1/auth/status' });
+    assert.equal(configured.json().passwordResetConfigured, true);
+    const revealed = await app.inject({
+      method: 'GET',
+      url: '/api/v1/settings/recovery-token',
+      headers: { cookie: sessionCookie },
+    });
+    assert.equal(revealed.json().token, recoveryKey);
+    const ordinarySettings = await app.inject({
+      method: 'GET',
+      url: '/api/v1/settings',
+      headers: { cookie: sessionCookie },
+    });
+    assert.doesNotMatch(JSON.stringify(ordinarySettings.json()), new RegExp(recoveryKey));
+
+    const reset = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/reset-password',
+      payload: { username: 'recovery-user', resetToken: recoveryKey, newPassword: 'a-new-safe-password' },
+    });
+    assert.equal(reset.statusCode, 204);
+
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: 'recovery-user', password: 'a-new-safe-password' },
+    });
+    assert.equal(login.statusCode, 200);
+  });
 });
 
 test('broadcasts a snapshot and later state changes to a display websocket', async () => {
