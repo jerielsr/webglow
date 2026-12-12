@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, systemPreferences } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, net, shell, systemPreferences } = require("electron");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -53,13 +53,19 @@ async function startWebGlow() {
   process.env.WEBGLOW_PUBLIC_URL ||= `${httpsEnabled ? "https" : "http"}://${networkAddress}:${publicPort}`;
 
   const appPath = app.getAppPath();
-  const [{ buildApp }, { getConfig }, { prepareHttpsListener }] = await Promise.all([
+  const [{ buildApp }, { getConfig }, { prepareHttpsListener }, { WledClient }] = await Promise.all([
     import(pathToFileURL(path.join(appPath, "dist", "app.js")).href),
     import(pathToFileURL(path.join(appPath, "dist", "config.js")).href),
     import(pathToFileURL(path.join(appPath, "dist", "https.js")).href),
+    import(pathToFileURL(path.join(appPath, "dist", "wled-client.js")).href),
   ]);
   const config = getConfig();
-  webglowServer = await buildApp({ config });
+  // Use Chromium's network stack for WLED requests in the desktop app. It
+  // follows macOS/Electron proxy and interface configuration, unlike Node's
+  // built-in fetch implementation. The standalone Node server still uses the
+  // default Node fetch through WledClient.
+  const wledClient = new WledClient((input, init) => net.fetch(input, init));
+  webglowServer = await buildApp({ config, wledClient });
   try {
     const secureListener = await prepareHttpsListener(webglowServer, config);
     await webglowServer.listen({ host: config.host, port: config.port });
@@ -73,9 +79,9 @@ async function startWebGlow() {
   portalHost = `127.0.0.1:${config.port}`;
   portalOrigin = `http://${portalHost}`;
   registerMicrophonePermissions();
-  createWindow(portalOrigin);
+  createWindow(`${portalOrigin}/admin`);
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow(portalOrigin);
+    if (BrowserWindow.getAllWindows().length === 0) createWindow(`${portalOrigin}/admin`);
   });
   app.on("before-quit", () => {
     quitting = true;
@@ -110,6 +116,13 @@ function registerMicrophonePermissions() {
   ipcMain.handle("webglow:microphone-status", async () => {
     if (process.platform !== "darwin") return "granted";
     return systemPreferences.getMediaAccessStatus("microphone");
+  });
+  ipcMain.handle("webglow:write-clipboard", async (event, text) => {
+    const senderUrl = event.senderFrame?.url || event.sender.getURL();
+    if (!isLocalPortal(senderUrl)) throw new Error("Clipboard access is only available to the local WebGlow app.");
+    if (typeof text !== "string") throw new TypeError("Clipboard text must be a string.");
+    clipboard.writeText(text);
+    return true;
   });
 }
 

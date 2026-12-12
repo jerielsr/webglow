@@ -1,5 +1,5 @@
 import { ApiError } from './errors.js';
-import { validateDmxFixtureConfig } from './dmx.js';
+import { validateArtNetFixtureConfig, validateDmxFixtureConfig } from './dmx.js';
 import {
   isPattern,
   TIMECODE_RATES,
@@ -90,13 +90,13 @@ function validateBoundedNumber(value: unknown, field: string, minimum: number, m
   return value;
 }
 
-function validateTargetIds(value: unknown): 'all' | string[] {
+function validateTargetIds(value: unknown, allowEmpty = false): 'all' | string[] {
   if (value === 'all') {
     return value;
   }
 
-  if (!Array.isArray(value) || value.length === 0 || !value.every((id) => typeof id === 'string')) {
-    throw new ApiError(400, 'invalid_request', 'ids must be "all" or a non-empty array of light IDs.', {
+  if (!Array.isArray(value) || (!allowEmpty && value.length === 0) || !value.every((id) => typeof id === 'string')) {
+    throw new ApiError(400, 'invalid_request', 'ids must be "all" or an array of light IDs.', {
       field: 'ids',
     });
   }
@@ -109,9 +109,14 @@ function validateTargetIds(value: unknown): 'all' | string[] {
   return ids;
 }
 
-function validateSceneTargetIds(value: unknown): SceneTargetIds {
+function validateSceneTargetIds(value: unknown, allowEmpty = false): SceneTargetIds {
   if (value === 'guests') return value;
-  return validateTargetIds(value);
+  return validateTargetIds(value, allowEmpty);
+}
+
+function validateHitTargetIds(value: unknown): HitResource['ids'] {
+  if (value === 'fixtures') return value;
+  return validateSceneTargetIds(value);
 }
 
 export function validateLightId(value: string): string {
@@ -203,18 +208,29 @@ export function validateDimmerAction(value: unknown): DimmerActionInput {
   };
 }
 
+export function validateCueFadeOverride(value: unknown): { fadeMs?: number } {
+  const record = asRecord(value, 'The cue action request');
+  rejectUnknownKeys(record, ['fadeMs']);
+  return record.fadeMs === undefined
+    ? {}
+    : { fadeMs: validateBoundedNumber(record.fadeMs, 'fadeMs', 0, 60_000) };
+}
+
 function validateVisualLayers(value: unknown): VisualEffectLayer[] {
   if (!Array.isArray(value) || value.length > 8) {
     throw new ApiError(400, 'invalid_request', 'layers must be a list of up to 8 visual layers.', { field: 'layers' });
   }
   return value.map((entry, index) => {
     const record = asRecord(entry, `layers[${index}]`);
-    rejectUnknownKeys(record, ['id', 'pattern', 'color', 'opacity', 'density', 'size', 'speed']);
+    rejectUnknownKeys(record, ['id', 'pattern', 'direction', 'color', 'opacity', 'density', 'size', 'speed']);
     if (typeof record.id !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(record.id)) {
       throw new ApiError(400, 'invalid_request', `layers[${index}].id must be a short identifier.`, { field: 'layers' });
     }
     if (!VISUAL_LAYER_PATTERNS.includes(record.pattern as (typeof VISUAL_LAYER_PATTERNS)[number])) {
-      throw new ApiError(400, 'invalid_request', `layers[${index}].pattern must be snowflakes, squares, or orbit.`, { field: 'layers' });
+      throw new ApiError(400, 'invalid_request', `layers[${index}].pattern must be snowflakes, squares, orbit, or bar-sweep.`, { field: 'layers' });
+    }
+    if (record.direction !== undefined && !['top-to-bottom', 'bottom-to-top', 'left-to-right', 'right-to-left'].includes(record.direction as string)) {
+      throw new ApiError(400, 'invalid_request', `layers[${index}].direction must be top-to-bottom, bottom-to-top, left-to-right, or right-to-left.`, { field: 'layers' });
     }
     if (!Number.isInteger(record.density)) {
       throw new ApiError(400, 'invalid_request', `layers[${index}].density must be an integer from 1 to 120.`, { field: 'layers' });
@@ -222,6 +238,7 @@ function validateVisualLayers(value: unknown): VisualEffectLayer[] {
     return {
       id: record.id,
       pattern: record.pattern as VisualEffectLayer['pattern'],
+      ...(record.direction === undefined ? {} : { direction: record.direction as VisualEffectLayer['direction'] }),
       color: normalizeColor(record.color),
       opacity: validateNumber(record.opacity, `layers[${index}].opacity`),
       density: validateBoundedNumber(record.density, `layers[${index}].density`, 1, 120),
@@ -276,7 +293,7 @@ export function validateCreateLight(value: unknown): CreateLightInput {
   }
 
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['id', 'name', 'fixtureNumber', 'kind', 'wled', 'dmx']);
+  rejectUnknownKeys(record, ['id', 'name', 'fixtureNumber', 'kind', 'wled', 'dmx', 'artnet']);
 
   const input: CreateLightInput = {};
   if (record.id !== undefined) {
@@ -294,8 +311,8 @@ export function validateCreateLight(value: unknown): CreateLightInput {
     }
     input.fixtureNumber = record.fixtureNumber as number;
   }
-  if (record.kind !== undefined && record.kind !== 'display' && record.kind !== 'wled' && record.kind !== 'dmx') {
-    throw new ApiError(400, 'invalid_request', 'kind must be "display", "wled", or "dmx".', { field: 'kind' });
+  if (record.kind !== undefined && record.kind !== 'display' && record.kind !== 'wled' && record.kind !== 'dmx' && record.kind !== 'artnet') {
+    throw new ApiError(400, 'invalid_request', 'kind must be "display", "wled", "dmx", or "artnet".', { field: 'kind' });
   }
   const kind = record.kind ?? 'display';
   if (kind === 'wled') {
@@ -313,6 +330,13 @@ export function validateCreateLight(value: unknown): CreateLightInput {
     input.dmx = validateDmxFixtureConfig(record.dmx);
   } else if (record.dmx !== undefined) {
     throw new ApiError(400, 'invalid_request', 'dmx can only be provided when kind is "dmx".', { field: 'dmx' });
+  }
+  if (kind === 'artnet') {
+    if (record.artnet === undefined) throw new ApiError(400, 'invalid_request', 'artnet is required when kind is "artnet".', { field: 'artnet' });
+    input.kind = 'artnet';
+    input.artnet = validateArtNetFixtureConfig(record.artnet);
+  } else if (record.artnet !== undefined) {
+    throw new ApiError(400, 'invalid_request', 'artnet can only be provided when kind is "artnet".', { field: 'artnet' });
   }
 
   return input;
@@ -362,10 +386,13 @@ export function validateLightPatch(value: unknown): LightPatch {
     patch.color = normalizeColor(record.color);
   }
   if (record.colors !== undefined) {
-    if (!Array.isArray(record.colors) || record.colors.length < 2 || record.colors.length > 8) {
+    if (record.colors === null) {
+      patch.colors = null;
+    } else if (!Array.isArray(record.colors) || record.colors.length < 2 || record.colors.length > 8) {
       throw new ApiError(400, 'invalid_request', 'colors must contain between 2 and 8 hex colours.', { field: 'colors' });
+    } else {
+      patch.colors = record.colors.map(normalizeColor);
     }
-    patch.colors = record.colors.map(normalizeColor);
   }
   if (record.colorTransition !== undefined) {
     if (!['snap', 'fade', 'ramp-up', 'ramp-down', 'ramp'].includes(record.colorTransition as string)) {
@@ -374,17 +401,20 @@ export function validateLightPatch(value: unknown): LightPatch {
     patch.colorTransition = (record.colorTransition === 'ramp' ? 'ramp-up' : record.colorTransition) as ColorTransition;
   }
   if (record.colorTransitions !== undefined) {
-    if (!Array.isArray(record.colorTransitions) || record.colorTransitions.length < 2 || record.colorTransitions.length > 8) {
+    if (record.colorTransitions === null) {
+      patch.colorTransitions = null;
+    } else if (!Array.isArray(record.colorTransitions) || record.colorTransitions.length < 2 || record.colorTransitions.length > 8) {
       throw new ApiError(400, 'invalid_request', 'colorTransitions must contain between 2 and 8 transition values.', { field: 'colorTransitions' });
-    }
-    patch.colorTransitions = record.colorTransitions.map((transition, index) => {
-      if (!['snap', 'fade', 'ramp-up', 'ramp-down', 'ramp'].includes(transition as string)) {
-        throw new ApiError(400, 'invalid_request', `colorTransitions[${index}] must be snap, fade, ramp-up, or ramp-down.`, { field: `colorTransitions[${index}]` });
+    } else {
+      patch.colorTransitions = record.colorTransitions.map((transition, index) => {
+        if (!['snap', 'fade', 'ramp-up', 'ramp-down', 'ramp'].includes(transition as string)) {
+          throw new ApiError(400, 'invalid_request', `colorTransitions[${index}] must be snap, fade, ramp-up, or ramp-down.`, { field: `colorTransitions[${index}]` });
+        }
+        return (transition === 'ramp' ? 'ramp-up' : transition) as ColorTransition;
+      });
+      if (record.colors !== undefined && Array.isArray(record.colors) && record.colorTransitions.length !== record.colors.length) {
+        throw new ApiError(400, 'invalid_request', 'colorTransitions must contain one transition for each colour.', { field: 'colorTransitions' });
       }
-      return (transition === 'ramp' ? 'ramp-up' : transition) as ColorTransition;
-    });
-    if (record.colors !== undefined && Array.isArray(record.colors) && record.colorTransitions.length !== record.colors.length) {
-      throw new ApiError(400, 'invalid_request', 'colorTransitions must contain one transition for each colour.', { field: 'colorTransitions' });
     }
   }
   if (record.colorStepMs !== undefined) {
@@ -492,11 +522,11 @@ export function validateChase(value: unknown): ChaseInput {
   return input;
 }
 
-export function validateCreateScene(value: unknown): CreateSceneInput {
+export function validateCreateScene(value: unknown, allowEmptyIds = false): CreateSceneInput {
   const record = asRecord(value, 'The request body');
   rejectUnknownKeys(record, ['id', 'name', 'label', 'notes', 'stackId', 'ids', 'state', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const id = validateSceneId(record.id);
-  const ids = validateSceneTargetIds(record.ids);
+  const ids = validateSceneTargetIds(record.ids, allowEmptyIds);
   const state = validateLightPatch(record.state);
   if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) {
     throw new ApiError(400, 'invalid_request', 'Cue state can only include output fields.', { field: 'state' });
@@ -530,19 +560,28 @@ export function validateCreateScene(value: unknown): CreateSceneInput {
 
 export function validateUpdateScene(value: unknown): UpdateSceneInput {
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['name', 'label', 'notes', 'stackId', 'ids', 'state', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
+  rejectUnknownKeys(record, ['name', 'label', 'notes', 'stackId', 'ids', 'state', 'stateMode', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const input: UpdateSceneInput = {};
   if (record.name !== undefined) input.name = validateName(record.name);
   if (record.label !== undefined) input.label = validateName(record.label);
   if (record.notes !== undefined) input.notes = validateText(record.notes, 'notes', 2_000);
   if (record.stackId !== undefined) input.stackId = validateCueStackId(record.stackId);
-  if (record.ids !== undefined) input.ids = validateSceneTargetIds(record.ids);
+  if (record.ids !== undefined) input.ids = validateSceneTargetIds(record.ids, true);
+  if (record.stateMode !== undefined) {
+    if (record.stateMode !== 'merge' && record.stateMode !== 'replace') {
+      throw new ApiError(400, 'invalid_request', 'stateMode must be "merge" or "replace".', { field: 'stateMode' });
+    }
+    if (record.state === undefined) throw new ApiError(400, 'invalid_request', 'stateMode can only be provided when state is included.', { field: 'stateMode' });
+    input.stateMode = record.stateMode;
+  }
   if (record.state !== undefined) {
-    const state = validateLightPatch(record.state);
+    const rawState = asRecord(record.state, 'state');
+    const clearColor = Object.hasOwn(rawState, 'color') && rawState.color === null;
+    const state = validateLightPatch(clearColor ? { ...rawState, color: undefined } : rawState);
     if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) {
       throw new ApiError(400, 'invalid_request', 'Cue state can only include output fields.', { field: 'state' });
     }
-    input.state = state;
+    input.state = { ...state, ...(clearColor ? { color: null } : {}) };
   }
   if (record.scaleEffect !== undefined) {
     if (typeof record.scaleEffect !== 'boolean') throw new ApiError(400, 'invalid_request', 'scaleEffect must be a boolean.', { field: 'scaleEffect' });
@@ -762,19 +801,48 @@ function validateChaseResource(value: unknown, field: string): ChaseResource {
 
 function validateHitResource(value: unknown, field: string): HitResource {
   const hit = asRecord(value, field);
-  rejectUnknownKeys(hit, ['id', 'name', 'stackId', 'sourceCueId', 'ids', 'state', 'durationMs', 'retriggerPolicy', 'shortcut', 'notes', 'updatedAt']);
+  rejectUnknownKeys(hit, ['id', 'name', 'stackId', 'sourceCueId', 'ids', 'guestTarget', 'excludedIds', 'colorEnabled', 'state', 'durationMs', 'sweepInMs', 'sweepInDirection', 'sweepOutMs', 'sweepOutDirection', 'retriggerPolicy', 'shortcut', 'notes', 'updatedAt']);
+  if (hit.colorEnabled !== undefined && typeof hit.colorEnabled !== 'boolean') throw new ApiError(400, 'invalid_timecode_program', `${field}.colorEnabled must be a boolean.`, { field: `${field}.colorEnabled` });
   const retriggerPolicy = hit.retriggerPolicy as HitRetriggerPolicy;
   if (!['restart', 'ignore', 'queue', 'extend', 'overlap'].includes(retriggerPolicy)) throw new ApiError(400, 'invalid_timecode_program', `${field}.retriggerPolicy is unsupported.`, { field: `${field}.retriggerPolicy` });
   const state = validateLightPatch(hit.state);
   if (state.name !== undefined || state.fixtureNumber !== undefined || state.expectedRevision !== undefined || state.phaseOffset !== undefined) throw new ApiError(400, 'invalid_timecode_program', `${field}.state can only include output fields.`, { field: `${field}.state` });
+  let guestTarget: HitResource['guestTarget'];
+  if (hit.guestTarget === 'all') guestTarget = 'all';
+  else if (hit.guestTarget !== undefined) {
+    const target = asRecord(hit.guestTarget, `${field}.guestTarget`);
+    rejectUnknownKeys(target, ['section']);
+    guestTarget = { section: validateName(target.section) };
+  }
+  const ids = guestTarget && Array.isArray(hit.ids) && hit.ids.length === 0 ? [] : validateHitTargetIds(hit.ids);
+  const excludedIds = hit.excludedIds === undefined ? undefined : (() => {
+    if (!Array.isArray(hit.excludedIds)) throw new ApiError(400, 'invalid_timecode_program', `${field}.excludedIds must be an array of light IDs.`, { field: `${field}.excludedIds` });
+    return validateTargetIds(hit.excludedIds, true) as string[];
+  })();
+  if (Array.isArray(ids) && ids.length === 0 && !guestTarget) {
+    throw new ApiError(400, 'invalid_timecode_program', `${field}.ids must contain a target when guestTarget is not set.`, { field: `${field}.ids` });
+  }
+  for (const directionField of ['sweepInDirection', 'sweepOutDirection'] as const) {
+    const direction = hit[directionField];
+    if (direction !== undefined && !EFFECT_DIRECTIONS.includes(direction as (typeof EFFECT_DIRECTIONS)[number])) {
+      throw new ApiError(400, 'invalid_timecode_program', `${field}.${directionField} is unsupported.`, { field: `${field}.${directionField}` });
+    }
+  }
   return {
     id: validateTimelineId(hit.id, `${field}.id`),
     name: validateName(hit.name),
     ...(hit.stackId === undefined ? {} : { stackId: validateCueStackId(hit.stackId) }),
     ...(hit.sourceCueId === undefined ? {} : { sourceCueId: validateSceneId(hit.sourceCueId) }),
-    ids: validateSceneTargetIds(hit.ids),
+    ids,
+    ...(guestTarget === undefined ? {} : { guestTarget }),
+    ...(excludedIds === undefined ? {} : { excludedIds }),
+    ...(hit.colorEnabled === undefined ? {} : { colorEnabled: hit.colorEnabled }),
     state,
     durationMs: validateBoundedNumber(hit.durationMs, `${field}.durationMs`, 1, 300_000),
+    ...(hit.sweepInMs === undefined ? {} : { sweepInMs: validateBoundedNumber(hit.sweepInMs, `${field}.sweepInMs`, 0, 60_000) }),
+    ...(hit.sweepInDirection === undefined ? {} : { sweepInDirection: hit.sweepInDirection as EffectDirection }),
+    ...(hit.sweepOutMs === undefined ? {} : { sweepOutMs: validateBoundedNumber(hit.sweepOutMs, `${field}.sweepOutMs`, 0, 60_000) }),
+    ...(hit.sweepOutDirection === undefined ? {} : { sweepOutDirection: hit.sweepOutDirection as EffectDirection }),
     retriggerPolicy,
     ...(hit.shortcut === undefined ? {} : { shortcut: validateText(hit.shortcut, `${field}.shortcut`, 32) }),
     ...(hit.notes === undefined ? {} : { notes: validateText(hit.notes, `${field}.notes`, 2_000) }),

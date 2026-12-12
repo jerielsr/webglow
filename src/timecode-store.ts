@@ -3,9 +3,27 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { validateTimecodeProgram } from './validation.js';
-import type { TimecodeProgram, TimecodeRate } from './types.js';
+import { LEGACY_DEFAULT_PROGRAMMER_COLOR, type LightPatch, type TimecodeProgram, type TimecodeRate } from './types.js';
 
 interface PersistedTimecode { version: 1; program: TimecodeProgram }
+
+export function stripLegacyDefaultBlueFromHits(program: TimecodeProgram, hitIds?: ReadonlySet<string>): boolean {
+  let changed = false;
+  program.hits = (program.hits ?? []).map((hit) => {
+    if (hitIds && !hitIds.has(hit.id)) return hit;
+    if (hit.colorEnabled === true) return hit;
+    if (hit.state.color?.toUpperCase() !== LEGACY_DEFAULT_PROGRAMMER_COLOR || (hit.state.pattern !== undefined && hit.state.pattern !== 'solid')) return hit;
+    const state: LightPatch = { ...hit.state };
+    delete state.color;
+    delete state.colors;
+    delete state.colorTransition;
+    delete state.colorTransitions;
+    delete state.colorStepMs;
+    changed = true;
+    return { ...hit, state };
+  });
+  return changed;
+}
 
 export const DEFAULT_TIMECODE_PROGRAM: TimecodeProgram = {
   frameRate: '25',
@@ -53,6 +71,7 @@ export class TimecodeStore {
       const parsed = JSON.parse(await readFile(this.dataFile, 'utf8')) as Partial<PersistedTimecode>;
       if (parsed.version !== 1 || !parsed.program) throw new Error('The saved timecode program does not match the expected format.');
       this.program = validateTimecodeProgram(parsed.program);
+      if (stripLegacyDefaultBlueFromHits(this.program)) await this.persist();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw new Error('Unable to load timecode program from ' + this.dataFile + ': ' + String(error));

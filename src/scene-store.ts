@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { ApiError } from './errors.js';
-import type { CreateSceneInput, CueStackResource, LightPatch, SceneResource, TimedCueEvent, UpdateSceneInput } from './types.js';
+import { LEGACY_DEFAULT_PROGRAMMER_COLOR, type CreateSceneInput, type CueStackResource, type LightPatch, type SceneResource, type TimedCueEvent, type UpdateSceneInput } from './types.js';
 
 interface PersistedScenes {
   version: 1;
@@ -27,6 +27,16 @@ function cloneScene(scene: SceneResource): SceneResource {
     ...(scene.scaleEffect === undefined ? {} : { scaleEffect: scene.scaleEffect }),
     ...(scene.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(scene.attributeTimings) }),
   };
+}
+
+function stripLegacyDefaultBlue(state: LightPatch): boolean {
+  if (state.color?.toUpperCase() !== LEGACY_DEFAULT_PROGRAMMER_COLOR || (state.pattern !== undefined && state.pattern !== 'solid')) return false;
+  delete state.color;
+  delete state.colors;
+  delete state.colorTransition;
+  delete state.colorTransitions;
+  delete state.colorStepMs;
+  return true;
 }
 
 function cloneStack(stack: CueStackResource): CueStackResource {
@@ -67,6 +77,8 @@ function hasStackShape(value: unknown): value is CueStackResource {
     Array.isArray(stack.cueOrder) && stack.cueOrder.every((id) => typeof id === 'string') &&
     (stack.timelineEvents === undefined || Array.isArray(stack.timelineEvents)) &&
     (stack.timelineDurationMs === undefined || typeof stack.timelineDurationMs === 'number') &&
+    (stack.mixMode === undefined || stack.mixMode === 'ltp' || stack.mixMode === 'htp') &&
+    (stack.master === undefined || (typeof stack.master === 'number' && Number.isFinite(stack.master) && stack.master >= 0 && stack.master <= 100)) &&
     (stack.loop === undefined || typeof stack.loop === 'boolean') &&
     (stack.loopCount === undefined || typeof stack.loopCount === 'number') &&
     (stack.followStackId === undefined || typeof stack.followStackId === 'string');
@@ -94,6 +106,7 @@ export class SceneStore {
     if (this.initialized) {
       return;
     }
+    let loadedPersistedData = false;
     try {
       const raw = await readFile(this.dataFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedScenes>;
@@ -102,14 +115,19 @@ export class SceneStore {
         (parsed.activeScalableCueId !== undefined && typeof parsed.activeScalableCueId !== 'string')) {
         throw new Error('The saved cue data does not match the expected format.');
       }
+      loadedPersistedData = true;
       this.activeScalableCueId = parsed.activeScalableCueId;
       for (const stack of parsed.stacks ?? [{ id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() }]) {
         this.stacks.set(stack.id, { ...stack, cueOrder: [...stack.cueOrder] });
       }
-      if (!this.stacks.has('main')) this.stacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
+      if (this.stacks.size === 0 && parsed.scenes.length > 0) {
+        this.stacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
+      }
+      let migratedLegacyBlue = false;
       for (const scene of parsed.scenes) {
         const normalized = cloneScene(scene);
-        if (!this.stacks.has(normalized.stackId)) normalized.stackId = 'main';
+        if (!this.stacks.has(normalized.stackId)) normalized.stackId = this.stacks.has('main') ? 'main' : this.stacks.keys().next().value ?? 'main';
+        if (normalized.ids === 'all' && stripLegacyDefaultBlue(normalized.state)) migratedLegacyBlue = true;
         this.scenes.set(scene.id, normalized);
       }
       for (const [id, stack] of this.stacks) {
@@ -117,12 +135,13 @@ export class SceneStore {
         const missing = [...this.scenes.values()].filter((scene) => scene.stackId === id && !validOrder.includes(scene.id)).sort(sortScenes).map((scene) => scene.id);
         this.stacks.set(id, { ...stack, cueOrder: [...validOrder, ...missing] });
       }
+      if (migratedLegacyBlue) await this.persist();
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw new Error('Unable to load saved cues from ' + this.dataFile + ': ' + String(error));
       }
     }
-    if (!this.stacks.has('main')) this.stacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
+    if (!loadedPersistedData && !this.stacks.has('main')) this.stacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
     this.initialized = true;
   }
 
@@ -135,14 +154,19 @@ export class SceneStore {
   }
 
   /** Atomically replace cues and stacks as one persisted showfile snapshot. */
-  async replaceAll(scenes: SceneResource[], stacks: CueStackResource[]): Promise<void> {
+  async replaceAll(scenes: SceneResource[], stacks: CueStackResource[], options: { stripLegacyDefaultBlue?: boolean } = {}): Promise<void> {
     const previousScenes = new Map([...this.scenes].map(([id, scene]) => [id, cloneScene(scene)]));
     const previousStacks = new Map([...this.stacks].map(([id, stack]) => [id, { ...stack, cueOrder: [...stack.cueOrder] }]));
     const previousActiveCue = this.activeScalableCueId;
     const nextScenes = new Map(scenes.map((scene) => [scene.id, cloneScene(scene)]));
     const nextStacks = new Map(stacks.map((stack) => [stack.id, cloneStack(stack)]));
-    if (!nextStacks.has('main')) nextStacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
-    if (nextScenes.size !== scenes.length || nextStacks.size !== stacks.length + (stacks.some((stack) => stack.id === 'main') ? 0 : 1)) {
+    if (options.stripLegacyDefaultBlue) for (const scene of nextScenes.values()) {
+      if (scene.ids === 'all') stripLegacyDefaultBlue(scene.state);
+    }
+    if (nextStacks.size === 0 && nextScenes.size > 0 && [...nextScenes.values()].every((scene) => scene.stackId === 'main')) {
+      nextStacks.set('main', { id: 'main', name: 'Main', cueOrder: [], updatedAt: new Date().toISOString() });
+    }
+    if (nextScenes.size !== scenes.length || nextStacks.size !== stacks.length + (nextStacks.has('main') && !stacks.some((stack) => stack.id === 'main') ? 1 : 0)) {
       throw new ApiError(400, 'invalid_showfile', 'Showfile cue and stack IDs must be unique.');
     }
     for (const scene of nextScenes.values()) {
@@ -176,7 +200,7 @@ export class SceneStore {
     if ([...this.stacks.values()].some((stack) => stack.name.toLocaleLowerCase() === normalized.toLocaleLowerCase())) {
       throw new ApiError(409, 'cue_stack_already_exists', 'A cue stack with this name already exists.');
     }
-    const stack: CueStackResource = { id: 'stack-' + randomUUID().slice(0, 8), name: normalized, cueOrder: [], updatedAt: new Date().toISOString() };
+    const stack: CueStackResource = { id: 'stack-' + randomUUID().slice(0, 8), name: normalized, cueOrder: [], mixMode: 'ltp', master: 100, updatedAt: new Date().toISOString() };
     this.stacks.set(stack.id, stack);
     try { await this.persist(); } catch (error) { this.stacks.delete(stack.id); throw error; }
     return { ...stack, cueOrder: [] };
@@ -203,6 +227,8 @@ export class SceneStore {
       ...current,
       ...(input.timelineEvents === undefined ? {} : { timelineEvents: structuredClone(input.timelineEvents) }),
       ...(input.timelineDurationMs === undefined ? {} : { timelineDurationMs: input.timelineDurationMs }),
+      ...(input.mixMode === undefined ? {} : { mixMode: input.mixMode }),
+      ...(input.master === undefined ? {} : { master: input.master }),
       ...(input.loop === undefined ? {} : { loop: input.loop }),
       ...(input.loopCount === undefined ? {} : { loopCount: input.loopCount }),
       ...(input.followStackId === undefined ? {} : input.followStackId === null ? { followStackId: undefined } : { followStackId: input.followStackId }),
@@ -239,12 +265,43 @@ export class SceneStore {
   async removeStack(id: string): Promise<CueStackResource | undefined> {
     const stack = this.stacks.get(id);
     if (!stack) return undefined;
-    if (id === 'main') throw new ApiError(409, 'cue_stack_required', 'The Main cue stack cannot be deleted.');
-    if ([...this.scenes.values()].some((scene) => scene.stackId === id)) {
-      throw new ApiError(409, 'cue_stack_not_empty', 'Move or delete the cues in this stack before deleting it.');
+    const moved = [...this.scenes.values()].filter((scene) => scene.stackId === id);
+    const movedById = new Map(moved.map((scene) => [scene.id, scene]));
+    const orderedMovedIds = [...stack.cueOrder.filter((cueId) => movedById.has(cueId)), ...moved.filter((scene) => !stack.cueOrder.includes(scene.id)).sort(sortScenes).map((scene) => scene.id)];
+    const previousStacks = new Map([...this.stacks].map(([stackId, item]) => [stackId, cloneStack(item)]));
+    const previousScenes = new Map([...this.scenes].map(([cueId, scene]) => [cueId, cloneScene(scene)]));
+    const timestamp = new Date().toISOString();
+    const remainingStacks = [...this.stacks.values()].filter((candidate) => candidate.id !== id);
+    let destination = id === 'main' ? undefined : this.stacks.get('main') ?? remainingStacks[0];
+    if (moved.length && !destination) {
+      let preservedId = 'stack-' + randomUUID().slice(0, 8);
+      while (this.stacks.has(preservedId)) preservedId = 'stack-' + randomUUID().slice(0, 8);
+      const occupied = new Set([...this.stacks.values()].filter((candidate) => candidate.id !== id).map((candidate) => candidate.name.toLocaleLowerCase()));
+      const baseName = `${stack.name} · preserved cues`;
+      let preservedName = baseName;
+      let suffix = 2;
+      while (occupied.has(preservedName.toLocaleLowerCase())) preservedName = `${baseName} ${suffix++}`;
+      destination = { id: preservedId, name: preservedName, cueOrder: [...orderedMovedIds], updatedAt: timestamp };
+      this.stacks.set(preservedId, destination);
+    } else if (moved.length && destination) {
+      destination = {
+        ...destination,
+        cueOrder: [...destination.cueOrder.filter((cueId) => !movedById.has(cueId)), ...orderedMovedIds],
+        updatedAt: timestamp,
+      };
+      this.stacks.set(destination.id, destination);
+    }
+    if (moved.length && destination) {
+      for (const scene of moved) this.scenes.set(scene.id, { ...scene, stackId: destination.id, revision: scene.revision + 1, updatedAt: timestamp });
     }
     this.stacks.delete(id);
-    try { await this.persist(); } catch (error) { this.stacks.set(id, stack); throw error; }
+    try { await this.persist(); } catch (error) {
+      this.stacks.clear();
+      previousStacks.forEach((item, stackId) => this.stacks.set(stackId, item));
+      this.scenes.clear();
+      previousScenes.forEach((scene, cueId) => this.scenes.set(cueId, scene));
+      throw error;
+    }
     return { ...stack, cueOrder: [...stack.cueOrder] };
   }
 
@@ -295,7 +352,16 @@ export class SceneStore {
       ...(input.notes === undefined ? {} : { notes: input.notes }),
       stackId: targetStackId,
       ...(input.ids === undefined ? {} : { ids: typeof input.ids === 'string' ? input.ids : [...input.ids] }),
-      ...(input.state === undefined ? {} : { state: { ...current.state, ...input.state } }),
+      ...(input.state === undefined ? {} : { state: (() => {
+        const { color, ...patch } = input.state!;
+        const state: LightPatch = {
+          ...(input.stateMode === 'replace' ? {} : current.state),
+          ...patch,
+          ...(color === undefined || color === null ? {} : { color }),
+        };
+        if (color === null) delete state.color;
+        return state;
+      })() }),
       ...(input.scaleEffect === undefined ? {} : { scaleEffect: input.scaleEffect }),
       ...(input.effectDirection === undefined ? {} : { effectDirection: input.effectDirection }),
       ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),
@@ -339,13 +405,16 @@ export class SceneStore {
     if (this.scenes.has(input.id)) {
       throw new ApiError(409, 'cue_already_exists', 'A cue with number "' + input.id + '" already exists.');
     }
+    const defaultStackId = this.stacks.has('main') ? 'main' : this.stacks.keys().next().value;
+    const stackId = input.stackId ?? defaultStackId;
+    if (!stackId) throw new ApiError(409, 'cue_stack_required', 'Create a cue stack before recording a cue.');
     const now = new Date().toISOString();
     const scene: SceneResource = {
       id: input.id,
       name: input.name ?? 'Cue ' + input.id,
       ...(input.label === undefined ? {} : { label: input.label }),
       ...(input.notes === undefined ? {} : { notes: input.notes }),
-      stackId: input.stackId ?? 'main',
+      stackId,
       ids: typeof input.ids === 'string' ? input.ids : [...input.ids],
       state: { ...input.state },
       ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),

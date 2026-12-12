@@ -183,36 +183,44 @@ test('fixture numbers can change without changing stable fixture IDs', async () 
   });
 });
 
-test('serves the portal and requires lights to be created before they can be fetched', async () => {
+test('serves the public join page and requires lights to be created before they can be fetched', async () => {
   await withApp(async (app) => {
     const portal = await app.inject({ method: 'GET', url: '/' });
     assert.equal(portal.statusCode, 200);
     assert.match(portal.headers['content-type'], /^text\/html/);
-    assert.match(portal.body, /WebGlow Console/);
+    assert.match(portal.body, /Join the room/);
 
     const setup = await app.inject({ method: 'GET', url: '/setup' });
-    assert.equal(setup.statusCode, 200);
-    assert.match(setup.body, /WebGlow Console/);
+    assert.equal(setup.statusCode, 308);
+    assert.equal(setup.headers.location, '/admin/setup');
+    const setupPage = await app.inject({ method: 'GET', url: setup.headers.location });
+    assert.equal(setupPage.statusCode, 200);
+    assert.match(setupPage.body, /WebGlow Console/);
 
     const monitor = await app.inject({ method: 'GET', url: '/monitor' });
-    assert.equal(monitor.statusCode, 200);
-    assert.match(monitor.body, /Live service health/);
+    assert.equal(monitor.statusCode, 308);
+    assert.equal(monitor.headers.location, '/admin/monitor');
+    const monitorPage = await app.inject({ method: 'GET', url: monitor.headers.location });
+    assert.equal(monitorPage.statusCode, 200);
+    assert.match(monitorPage.body, /Live service health/);
 
     const playback = await app.inject({ method: 'GET', url: '/playback' });
-    assert.equal(playback.statusCode, 200);
-    assert.match(playback.body, /id="view-playback"/);
+    assert.equal(playback.statusCode, 308);
+    assert.equal(playback.headers.location, '/admin/playback');
+    const playbackPage = await app.inject({ method: 'GET', url: playback.headers.location });
+    assert.equal(playbackPage.statusCode, 200);
+    assert.match(playbackPage.body, /id="view-playback"/);
     const timelinesAlias = await app.inject({ method: 'GET', url: '/timelines' });
-    assert.equal(timelinesAlias.statusCode, 200);
-    assert.match(timelinesAlias.body, /id="view-playback"/);
+    assert.equal(timelinesAlias.statusCode, 308);
+    assert.equal(timelinesAlias.headers.location, '/admin/timelines');
 
     const join = await app.inject({ method: 'GET', url: '/join' });
-    assert.equal(join.statusCode, 200);
-    assert.match(join.body, /Please enter your name/);
-    assert.doesNotMatch(join.body, /API token/);
+    assert.equal(join.statusCode, 308);
+    assert.equal(join.headers.location, '/');
 
     const settings = await app.inject({ method: 'GET', url: '/settings' });
-    assert.equal(settings.statusCode, 200);
-    assert.match(settings.body, /System settings/);
+    assert.equal(settings.statusCode, 308);
+    assert.equal(settings.headers.location, '/admin/settings');
 
     const missing = await app.inject({ method: 'GET', url: '/api/v1/lights/tablet' });
     assert.equal(missing.statusCode, 404);
@@ -492,7 +500,7 @@ test('registers guest display lights and exposes the share QR and resource summa
     assert.equal(settings.json().guestRegistrationEnabled, true);
 
     const status = await app.inject({ method: 'GET', url: '/api/v1/guest-registration' });
-    assert.deepEqual(status.json(), { enabled: true, seatSections: ['Left', 'Center', 'Right'] });
+    assert.deepEqual(status.json(), { enabled: true, seatSections: ['Left', 'Centre', 'Right'] });
 
     const registered = await app.inject({
       method: 'POST',
@@ -682,9 +690,10 @@ test('adds and drives a WLED fixture through its JSON API', async () => {
     });
     assert.equal(updated.statusCode, 200);
     const command = JSON.parse(calls.at(-1).init.body);
-    assert.equal(command.on, true);
+    assert.equal(command.seg[0].on, true);
+    assert.equal(Object.hasOwn(command, 'on'), false);
     assert.equal(command.tt, 10);
-    assert.deepEqual(command.seg[0].col, [[255, 0, 170]]);
+    assert.deepEqual(command.seg[0].col, [[255, 0, 170], [0, 0, 0], [0, 0, 0]]);
     assert.equal(command.seg[0].fx, 1);
     assert.equal(command.seg[0].sx, 102);
     assert.equal(command.tb, updated.json().state.patternStartedAt >>> 0);
@@ -709,6 +718,23 @@ test('adds and drives a WLED fixture through its JSON API', async () => {
     const refreshed = await app.inject({ method: 'POST', url: '/api/v1/lights/garden-wled/wled/refresh' });
     assert.equal(refreshed.statusCode, 200);
     assert.equal(refreshed.json().light.kind, 'wled');
+  }, {}, { wledClient });
+});
+
+test('explains macOS Local Network permission when a WLED host is unreachable', { skip: process.platform !== 'darwin' }, async () => {
+  const wledClient = new WledClient(async () => {
+    throw new TypeError('fetch failed', { cause: Object.assign(new Error('No route to host'), { code: 'EHOSTUNREACH' }) });
+  });
+
+  await withApp(async (app) => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/lights',
+      payload: { id: 'wled-network-failure', kind: 'wled', wled: { url: 'http://wled.test', segment: 0 } },
+    });
+    assert.equal(response.statusCode, 502);
+    assert.match(response.body, /Local Network/);
+    assert.match(response.body, /unsigned or duplicate app copies/);
   }, {}, { wledClient });
 });
 

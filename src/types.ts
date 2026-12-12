@@ -1,10 +1,13 @@
-export const PATTERNS = ['solid', 'breathe', 'pulse', 'strobe', 'rainbow', 'chase', 'twinkle', 'ramp-up', 'ramp-down', 'multi-chase'] as const;
+export const PATTERNS = ['solid', 'breathe', 'pulse', 'strobe', 'rainbow', 'chase', 'twinkle', 'ramp-up', 'ramp-down', 'multi-chase', 'color-chase'] as const;
 
 export type Pattern = (typeof PATTERNS)[number];
 export type ColorTransition = 'snap' | 'fade' | 'ramp-up' | 'ramp-down';
 export type EffectDirection = 'forward' | 'reverse' | 'front-to-back' | 'back-to-front' | 'diagonal-left' | 'diagonal-right' | 'center-out' | 'edges-in' | 'random';
 
-export const FIXTURE_KINDS = ['display', 'wled', 'dmx'] as const;
+export const FIXTURE_KINDS = ['display', 'wled', 'dmx', 'artnet'] as const;
+
+/** Colour used as the default by older programmer versions, before colour was opt-in. */
+export const LEGACY_DEFAULT_PROGRAMMER_COLOR = '#2EA8FF';
 
 export type FixtureKind = (typeof FIXTURE_KINDS)[number];
 
@@ -17,6 +20,11 @@ export interface WledFixtureConfig {
   url: string;
   segment: number;
   effectMap?: Partial<Record<Pattern, number>>;
+}
+
+export interface WledPresetResource {
+  id: number;
+  name: string;
 }
 
 export type DmxChannelFunction = 'operation' | 'red' | 'green' | 'blue' | 'dimmer' | 'speed' | 'fixed';
@@ -43,6 +51,17 @@ export interface DmxFixtureConfig {
   startAddress: number;
 }
 
+/** Connection and channel patch for a fixture receiving Art-Net over UDP. */
+export interface ArtNetFixtureConfig {
+  /** IPv4 address of the Art-Net node or fixture. */
+  address: string;
+  /** Art-Net Port-Address (Net + Sub-Net + Universe), from 0 to 32767. */
+  universe: number;
+  profileId: string;
+  /** DMX start address within the selected Art-Net universe, from 1 to 512. */
+  startAddress: number;
+}
+
 /** Identifies a browser display created through the public guest join page. */
 export interface GuestFixtureConfig {
   registeredAt: string;
@@ -56,13 +75,15 @@ export interface GuestFixtureConfig {
   sessionTokenHash?: string;
 }
 
-export const VISUAL_LAYER_PATTERNS = ['snowflakes', 'squares', 'orbit'] as const;
+export const VISUAL_LAYER_PATTERNS = ['snowflakes', 'squares', 'orbit', 'bar-sweep'] as const;
 export type VisualLayerPattern = (typeof VISUAL_LAYER_PATTERNS)[number];
+export type BarSweepDirection = 'top-to-bottom' | 'bottom-to-top' | 'left-to-right' | 'right-to-left';
 
 /** A lightweight procedural overlay drawn above the display's base lighting. */
 export interface VisualEffectLayer {
   id: string;
   pattern: VisualLayerPattern;
+  direction?: BarSweepDirection;
   color: string;
   opacity: number;
   density: number;
@@ -113,8 +134,12 @@ export interface LightResource {
   kind: FixtureKind;
   /** Present only for a physical WLED fixture. */
   wled?: WledFixtureConfig;
+  /** Last saved WLED preset triggered from WebGlow, cleared on the next manual state change. */
+  wledPreset?: WledPresetResource;
   /** Present only for a patched DMX fixture. */
   dmx?: DmxFixtureConfig;
+  /** Present only for a fixture controlled over Art-Net. */
+  artnet?: ArtNetFixtureConfig;
   /** Present only for a display registered by a guest. */
   guest?: GuestFixtureConfig;
   state: LightState;
@@ -129,6 +154,7 @@ export interface CreateLightInput {
   kind?: FixtureKind;
   wled?: WledFixtureConfig;
   dmx?: DmxFixtureConfig;
+  artnet?: ArtNetFixtureConfig;
   guest?: GuestFixtureConfig;
 }
 
@@ -139,11 +165,11 @@ export interface LightPatch {
   brightness?: number;
   color?: string;
   /** Optional palette used by multicolour patterns. */
-  colors?: string[];
+  colors?: string[] | null;
   /** @deprecated Use colorTransitions to configure each palette step. */
   colorTransition?: ColorTransition;
   /** Transition from each colour to the following colour; the final entry wraps to the first. */
-  colorTransitions?: ColorTransition[];
+  colorTransitions?: ColorTransition[] | null;
   colorStepMs?: number;
   pattern?: Pattern;
   speed?: number;
@@ -200,6 +226,10 @@ export interface CueStackResource {
   id: string;
   name: string;
   cueOrder: string[];
+  /** Dimmer arbitration between active cue stacks. HTP applies to intensity; other attributes remain LTP. */
+  mixMode?: 'ltp' | 'htp';
+  /** Per-stack master level, from 0 to 100 percent. */
+  master?: number;
   /** Relative cue triggers recorded for this stack, beginning at stack time zero. */
   timelineEvents?: TimedCueEvent[];
   timelineDurationMs?: number;
@@ -207,6 +237,14 @@ export interface CueStackResource {
   loopCount?: number;
   followStackId?: string;
   updatedAt: string;
+}
+
+export interface PlaybackFaderResource {
+  id: string;
+  slot: number;
+  name: string;
+  targetType: 'stack' | 'hit';
+  targetId: string;
 }
 
 /** A saved operator group containing a fixed set of fixture IDs. */
@@ -217,13 +255,21 @@ export interface FixtureGroupResource {
   updatedAt: string;
 }
 
+/** A saved operator layout page; a fixture may appear on more than one page. */
+export interface FixturePageResource {
+  id: string;
+  name: string;
+  placements: Array<{ fixtureId: string; x: number; y: number; width?: number; height?: number }>;
+}
+
 export interface UpdateSceneInput {
   name?: string;
   label?: string;
   notes?: string;
   stackId?: string;
   ids?: 'all' | 'guests' | string[];
-  state?: LightPatch;
+  state?: Omit<LightPatch, 'color'> & { color?: string | null };
+  stateMode?: 'merge' | 'replace';
   attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
   delayMs?: number;
   fadeOutMs?: number;
@@ -332,9 +378,22 @@ export interface HitResource {
   name: string;
   stackId?: string;
   sourceCueId?: string;
-  ids: 'all' | 'guests' | string[];
+  /** `fixtures` targets physical fixtures only; `all` includes fixtures and joined phones. */
+  ids: 'all' | 'fixtures' | 'guests' | string[];
+  /** Dynamic audience target; new matching phone fixtures join an active hit. */
+  guestTarget?: 'all' | { section: string };
+  /** Fixtures excluded from an otherwise dynamic target, such as after a remove operation. */
+  excludedIds?: string[];
+  /** Distinguishes an intentionally saved legacy-blue colour from the old default blue. */
+  colorEnabled?: boolean;
   state: LightPatch;
   durationMs: number;
+  /** Time spread between the first and last fixture activating for the hit. */
+  sweepInMs?: number;
+  sweepInDirection?: EffectDirection;
+  /** Time spread between fixtures restoring after the hold completes. */
+  sweepOutMs?: number;
+  sweepOutDirection?: EffectDirection;
   retriggerPolicy: HitRetriggerPolicy;
   shortcut?: string;
   notes?: string;

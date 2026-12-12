@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
@@ -13,9 +13,10 @@ import Fastify, { type FastifyBaseLogger, type FastifyInstance, type FastifyRequ
 import QRCode from 'qrcode';
 
 import { CommandHistoryStore, HISTORY_RETENTIONS, type HistoryFixtureState, type HistoryRetention } from './command-history-store.js';
+import { ArtNetOutput, ARTNET_AUTO_INTERFACE, listArtNetNetworkInterfaces } from './artnet.js';
 import { CloudflaredTunnel } from './cloudflared-tunnel.js';
 import { getConfig, type WebglowConfig } from './config.js';
-import { DmxProfileStore, UdmxOutput, validateDmxFixtureConfig, validateDmxFixtureProfile, validateDmxPatch } from './dmx.js';
+import { DmxProfileStore, UdmxOutput, validateArtNetFixtureConfig, validateArtNetPatch, validateDmxFixtureConfig, validateDmxFixtureProfile, validateDmxPatch } from './dmx.js';
 import { ApiError } from './errors.js';
 import { LightStore } from './light-store.js';
 import { Metrics } from './metrics.js';
@@ -23,12 +24,13 @@ import { PortalAuth } from './portal-auth.js';
 import { SceneStore } from './scene-store.js';
 import { SettingsStore } from './settings-store.js';
 import { SHOWFILE_FORMAT, SHOWFILE_MAX_MEDIA_BYTES, mediaContentType, validateShowPackage, validateShowfile } from './showfile.js';
-import { getRateInfo, TimecodeStore } from './timecode-store.js';
-import { DEFAULT_LIGHT_STATE, PATTERNS, type ChaseResource, type HitResource, type LightPatch, type LightResource, type SceneResource, type TimedCueEvent, type TimecodeProgram } from './types.js';
+import { getRateInfo, stripLegacyDefaultBlueFromHits, TimecodeStore } from './timecode-store.js';
+import { DEFAULT_LIGHT_STATE, LEGACY_DEFAULT_PROGRAMMER_COLOR, PATTERNS, type ChaseResource, type EffectDirection, type FixturePageResource, type HitResource, type LightPatch, type LightResource, type PlaybackFaderResource, type SceneResource, type TimedCueEvent, type TimecodeProgram, type TimecodeRate, type TimecodeSequence } from './types.js';
 import { WledClient } from './wled-client.js';
 import {
   validateBatchLightPatch,
   validateChase,
+  validateCueFadeOverride,
   validateCreateScene,
   validateCueStackId,
   validateCreateLight,
@@ -53,6 +55,11 @@ const MEDIA_TYPES: Record<string, { extension: string; kind: 'image' | 'video' }
 const MEDIA_CONTENT_TYPES: Record<string, string> = Object.fromEntries(
   Object.entries(MEDIA_TYPES).map(([contentType, value]) => [value.extension, contentType]),
 );
+const BUILT_IN_MEDIA_PRESETS = [
+  { id: '11111111-1111-4111-8111-111111111101.gif', name: 'Animated star' },
+  { id: '11111111-1111-4111-8111-111111111102.gif', name: 'Moving stripes' },
+  { id: '11111111-1111-4111-8111-111111111103.gif', name: 'Christmas tree' },
+] as const;
 
 export interface BuildAppOptions {
   config?: Partial<WebglowConfig>;
@@ -65,6 +72,7 @@ export interface BuildAppOptions {
   wledClient?: WledClient;
   dmxProfileStore?: DmxProfileStore;
   dmxOutput?: UdmxOutput;
+  artnetOutput?: ArtNetOutput;
 }
 
 function mergeConfig(overrides: Partial<WebglowConfig> = {}): WebglowConfig {
@@ -215,21 +223,63 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const wled = options.wledClient ?? new WledClient();
   const dmxProfiles = options.dmxProfileStore ?? new DmxProfileStore(config.dmxProfilesFile);
   const dmxOutput = options.dmxOutput ?? new UdmxOutput();
+  const artnetOutput = options.artnetOutput ?? new ArtNetOutput();
   await Promise.all([store.initialize(), settings.initialize(), scenes.initialize(), timecode.initialize(), dmxProfiles.initialize()]);
   await history.initialize(settings.getPublicSettings().historyRetention);
   await mkdir(config.mediaDirectory, { recursive: true });
+  for (const preset of BUILT_IN_MEDIA_PRESETS) {
+    try {
+      await copyFile(join(config.staticRoot, 'media-presets', preset.id), join(config.mediaDirectory, preset.id), fsConstants.COPYFILE_EXCL);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'ENOENT') throw error;
+    }
+  }
   const portalAuth = new PortalAuth(settings, config.passwordResetToken);
   const cloudflared = new CloudflaredTunnel(settings, config.port);
   const metrics = new Metrics();
   const guestConnections = new Map<string, number>();
   const guestRegistrationAttempts = new Map<string, { count: number; resetAt: number }>();
   let lastDmxOutputWarning: string | undefined;
+  let lastArtNetOutputWarning: string | undefined;
+  const lastWledOutputWarnings = new Map<string, string>();
+  const wledOutputQueues = new Map<string, Promise<void>>();
   let guestOutboundWebsocketBytes = 0;
   let guestExpiryTimer: NodeJS.Timeout | undefined;
   let activeScalableCueId: string | null = scenes.getActiveScalableCue() ?? null;
   const activeCueByStack = new Map<string, string>();
-  let cueApplyGeneration = 0;
+  const releasedCueByStack = new Map<string, string>();
+  let lastActiveCueStackId: string | null = null;
+  type ApiTimelineRecording = {
+    active: boolean;
+    sequenceId: string;
+    clockMode: 'internal' | 'ltc';
+    frameRate: TimecodeRate;
+    anchorFrame: number;
+    anchorAt: number;
+    endFrame?: number;
+    eventIds: Set<string>;
+  };
+  let apiTimelineRecording: ApiTimelineRecording | null = null;
+  let apiTimelineWriteQueue: Promise<void> = Promise.resolve();
+  const cueApplyGeneration = new Map<string, number>();
   const followCueTimers = new Map<string, NodeJS.Timeout>();
+  const followCueDueAt = new Map<string, number>();
+  const pausedCueFollows = new Map<string, { cueId: string; remainingMs: number }>();
+  type StackOutputLayer = { patch: LightPatch; fieldAt: Map<string, number> };
+  const stackOutputLayers = new Map<string, Map<string, StackOutputLayer>>();
+  const stackOutputBaselines = new Map<string, LightPatch>();
+  let stackOutputClock = 0;
+  type SequencePlaybackRun = {
+    sequenceId: string;
+    status: 'playing' | 'paused' | 'completed' | 'stopped';
+    positionMs: number;
+    startedAt: number;
+    timers: NodeJS.Timeout[];
+    queuedEvents: number;
+    dispatchQueue: Promise<void>;
+  };
+  const sequencePlaybackRuns = new Map<string, SequencePlaybackRun>();
   const chasePlayback = new Map<string, {
     timer: NodeJS.Timeout | null;
     stepIndex: number;
@@ -243,13 +293,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     bpm: number;
   }>();
   const chaseTapTimes = new Map<string, number>();
-  const hitPlayback = new Map<string, {
+  type HitPlaybackRun = {
     timer: NodeJS.Timeout | null;
     activeUntil: number;
+    hit: HitResource;
     baseline: Array<{ id: string; patch: LightPatch }>;
     queue: number;
+    fadeOutMs: number;
+    fadeOutUntil: number | null;
+    sweepOutMs: number;
+    sweepOutDirection: EffectDirection;
+    sweepTimers: NodeJS.Timeout[];
+    sweepGeneration: number;
+    patchQueue: Promise<void>;
+  };
+  const hitPlayback = new Map<string, HitPlaybackRun>();
+  const timecodeTransientRuns = new Map<string, {
+    timer: NodeJS.Timeout | null;
+    baseline: Array<{ id: string; patch: LightPatch }>;
+    patch: LightPatch;
+    ids: HitResource['ids'];
+    guestTarget?: HitResource['guestTarget'];
   }>();
-  const timecodeTransientRuns = new Map<string, { timer: NodeJS.Timeout | null; baseline: Array<{ id: string; patch: LightPatch }> }>();
   let historyBaseline = new Map((await store.list()).map((light) => [light.id, historyLightState(light)]));
   const undoTransitions: Array<{ beforeState: HistoryFixtureState[]; afterState: HistoryFixtureState[] }> = [];
   const redoTransitions: Array<{ beforeState: HistoryFixtureState[]; afterState: HistoryFixtureState[] }> = [];
@@ -261,6 +326,41 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (message !== lastDmxOutputWarning) app.log.warn({ err: error }, context);
     lastDmxOutputWarning = message;
     return message;
+  }
+
+  function logOptionalArtNetFailure(error: unknown, context: string): string {
+    const message = error instanceof Error ? error.message : 'The Art-Net output could not be refreshed.';
+    if (message !== lastArtNetOutputWarning) app.log.warn({ err: error }, context);
+    lastArtNetOutputWarning = message;
+    return message;
+  }
+
+  function logWledOutputFailure(light: LightResource, error: unknown): void {
+    const message = error instanceof Error ? error.message : 'The WLED fixture could not be reached.';
+    if (lastWledOutputWarnings.get(light.id) === message) return;
+    lastWledOutputWarnings.set(light.id, message);
+    app.log.warn({ err: error, lightId: light.id, lightName: light.name }, 'WLED fixture is unavailable; other fixture and browser outputs will continue.');
+  }
+
+  function clearWledOutputFailure(light: LightResource): void {
+    if (!lastWledOutputWarnings.delete(light.id)) return;
+    app.log.info({ lightId: light.id, lightName: light.name }, 'WLED fixture output has recovered.');
+  }
+
+  function queueWledOutputCommand(light: LightResource, command: () => Promise<void>): Promise<void> {
+    const previous = wledOutputQueues.get(light.id) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(command);
+    let tracked: Promise<void>;
+    tracked = pending.then(() => {
+      clearWledOutputFailure(light);
+    }, (error: unknown) => {
+      logWledOutputFailure(light, error);
+      throw error;
+    }).finally(() => {
+      if (wledOutputQueues.get(light.id) === tracked) wledOutputQueues.delete(light.id);
+    });
+    wledOutputQueues.set(light.id, tracked);
+    return tracked;
   }
 
   function sessionFor(request: FastifyRequest): { username: string } | undefined {
@@ -288,8 +388,96 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (hasControllerAccess(request)) return;
     const expectedToken = configuredApiToken();
     if (settings.hasPortalAccount() || expectedToken) {
+      if (request.headers['x-webglow-console'] === 'true') {
+        throw new ApiError(
+          401,
+          'portal_login_required',
+          'Your portal session is missing or expired. Sign in with your portal username and password; Bearer tokens are only for external API clients.',
+        );
+      }
       throw new ApiError(401, 'unauthorized', 'Sign in to the portal or provide a valid Bearer token.');
     }
+  }
+
+  function isExternalApiActionRequest(request: FastifyRequest): boolean {
+    if (request.headers['x-webglow-console'] === 'true' || sessionFor(request)) return false;
+    const token = request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
+    const expectedToken = configuredApiToken();
+    return expectedToken ? Boolean(hasValidToken(token, expectedToken)) : true;
+  }
+
+  function apiRecordingPosition(recording: ApiTimelineRecording): { frame: number; timeMs: number } {
+    const fps = getRateInfo(recording.frameRate).actual;
+    const frame = recording.anchorFrame + (recording.active ? Math.max(0, Date.now() - recording.anchorAt) * fps / 1_000 : 0);
+    const boundedFrame = recording.endFrame === undefined ? frame : Math.min(frame, recording.endFrame);
+    return { frame: Math.max(0, boundedFrame), timeMs: Math.max(0, boundedFrame) * 1_000 / fps };
+  }
+
+  function apiRecordingPublicState(): Record<string, unknown> {
+    if (!apiTimelineRecording) return { active: false, sequenceId: null, eventIds: [] };
+    const position = apiRecordingPosition(apiTimelineRecording);
+    return {
+      active: apiTimelineRecording.active,
+      sequenceId: apiTimelineRecording.sequenceId,
+      clockMode: apiTimelineRecording.clockMode,
+      frameRate: apiTimelineRecording.frameRate,
+      frame: position.frame,
+      timeMs: position.timeMs,
+      eventIds: [...apiTimelineRecording.eventIds],
+    };
+  }
+
+  async function recordExternalApiEvents(request: FastifyRequest, events: Array<Omit<TimedCueEvent, 'id' | 'frame' | 'timeMs'>>, freeShowTriggerAuthorized = false): Promise<void> {
+    const recording = apiTimelineRecording;
+    const acceptedExternalRequest = isExternalApiActionRequest(request) || (freeShowTriggerAuthorized && request.headers['x-webglow-console'] !== 'true' && !sessionFor(request));
+    if (!recording?.active || !acceptedExternalRequest || !events.length) return;
+    const position = apiRecordingPosition(recording);
+    if (recording.endFrame !== undefined && position.frame >= recording.endFrame) return;
+    const entries: TimedCueEvent[] = events.map((event) => ({
+      ...structuredClone(event),
+      id: randomUUID(),
+      frame: Math.max(0, Math.round(position.frame)),
+      timeMs: position.timeMs,
+    }));
+    const write = apiTimelineWriteQueue.catch(() => undefined).then(async () => {
+      const program = timecode.get();
+      const sequence = program.sequences.find((candidate) => candidate.id === recording.sequenceId);
+      if (!sequence) {
+        recording.active = false;
+        app.log.warn({ sequenceId: recording.sequenceId }, 'API timecode recording stopped because its timeline no longer exists.');
+        return;
+      }
+      if (sequence.events.length + entries.length > 4_000) {
+        recording.active = false;
+        app.log.warn({ sequenceId: recording.sequenceId }, 'API timecode recording stopped at the 4,000-event timeline limit.');
+        return;
+      }
+      sequence.events.push(...entries);
+      sequence.events.sort((left, right) => (left.timeMs ?? left.frame) - (right.timeMs ?? right.frame));
+      await timecode.replace(validateTimecodeProgram(program));
+      entries.forEach((entry) => recording.eventIds.add(entry.id));
+    });
+    apiTimelineWriteQueue = write;
+    try {
+      await write;
+    } catch (error) {
+      app.log.error({ err: error, sequenceId: recording.sequenceId }, 'API timecode event could not be saved.');
+    }
+  }
+
+  function preserveRecordedApiEvents(program: TimecodeProgram): TimecodeProgram {
+    const recording = apiTimelineRecording;
+    if (!recording?.eventIds.size) return program;
+    const persistedSequence = timecode.get().sequences.find((candidate) => candidate.id === recording.sequenceId);
+    const incomingSequence = program.sequences.find((candidate) => candidate.id === recording.sequenceId);
+    if (!persistedSequence || !incomingSequence) return program;
+    const included = new Set(incomingSequence.events.map((event) => event.id));
+    const missing = persistedSequence.events.filter((event) => recording.eventIds.has(event.id) && !included.has(event.id));
+    if (missing.length) {
+      incomingSequence.events.push(...structuredClone(missing));
+      incomingSequence.events.sort((left, right) => (left.timeMs ?? left.frame) - (right.timeMs ?? right.frame));
+    }
+    return program;
   }
 
   function historyLightState(light: LightResource): HistoryFixtureState {
@@ -394,7 +582,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   function guestJoinUrl(request: FastifyRequest): string {
     const base = publicBaseUrl(request);
-    return new URL('join', base.replace(/\/$/, '') + '/').toString();
+    return new URL('/', base).toString();
   }
 
   function noteGuestRegistration(request: FastifyRequest): void {
@@ -480,6 +668,36 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       patch.pattern !== undefined || patch.speed !== undefined;
   }
 
+  function sanitizeLightPatchForFixture(light: LightResource, patch: LightPatch): LightPatch {
+    const profileId = light.kind === 'dmx' ? light.dmx?.profileId : light.kind === 'artnet' ? light.artnet?.profileId : undefined;
+    if (!profileId) return patch;
+    const profile = dmxProfiles.get(profileId);
+    if (!profile) return patch;
+    const functions = new Set(profile.channels.map((channel) => channel.function));
+    const hasRgb = ['red', 'green', 'blue'].every((channel) => functions.has(channel as 'red' | 'green' | 'blue'));
+    const singleDimmerOnly = profile.channels.length === 1 && functions.has('dimmer');
+    const supportsEffects = !singleDimmerOnly && (hasRgb || functions.has('operation') || functions.has('speed'));
+    const filtered = { ...patch };
+    if (!hasRgb) {
+      delete filtered.color;
+      delete filtered.colors;
+      delete filtered.colorTransition;
+      delete filtered.colorTransitions;
+      delete filtered.colorStepMs;
+    }
+    if (!supportsEffects) {
+      delete filtered.pattern;
+      delete filtered.speed;
+      delete filtered.phaseOffset;
+    }
+    // Browser-only content has no meaning on a physical DMX output.
+    delete filtered.mediaUrl;
+    delete filtered.mediaKind;
+    delete filtered.mediaOpacity;
+    delete filtered.layers;
+    return filtered;
+  }
+
   function effectClockChanges(light: LightResource, patch: LightPatch): boolean {
     const current = light.state;
     return (patch.pattern !== undefined && patch.pattern !== current.pattern) ||
@@ -501,9 +719,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ...(patch.on === undefined ? {} : { on: patch.on }),
         ...(patch.brightness === undefined ? {} : { brightness: patch.brightness }),
         ...(patch.color === undefined ? {} : { color: patch.color }),
-        ...(patch.colors === undefined ? {} : { colors: [...patch.colors] }),
+        ...(patch.colors === undefined ? {} : { colors: patch.colors ? [...patch.colors] : undefined }),
         ...(patch.colorTransition === undefined ? {} : { colorTransition: patch.colorTransition }),
-        ...(patch.colorTransitions === undefined ? {} : { colorTransitions: [...patch.colorTransitions] }),
+        ...(patch.colorTransitions === undefined ? {} : { colorTransitions: patch.colorTransitions ? [...patch.colorTransitions] : undefined }),
         ...(patch.colorStepMs === undefined ? {} : { colorStepMs: patch.colorStepMs }),
         ...(patch.pattern === undefined ? {} : { pattern: patch.pattern }),
         ...(patch.speed === undefined ? {} : { speed: patch.speed }),
@@ -518,17 +736,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /**
-   * WLED is driven before its persisted state changes. uDMX is deliberately
-   * fail-soft: it is optional hardware, so state and browser lights still
-   * update when no adapter is attached; its output error stays in DMX status.
+   * Persist logical state first, then enqueue WLED commands independently so
+   * a slow or unavailable device cannot block browser output or other fixtures.
+   * uDMX is deliberately fail-soft and keeps its output error in DMX status.
    */
   async function updateLights(updates: Array<{ id: string; patch: LightPatch }>): Promise<LightResource[]> {
     const current = await Promise.all(updates.map((update) => store.get(update.id)));
     if (current.some((light) => !light)) return [];
 
     const existing = current as LightResource[];
+    const normalizedUpdates = updates.map((update, index) => {
+      const patch = sanitizeLightPatchForFixture(existing[index], update.patch);
+      if (existing[index].kind === 'wled' && existing[index].wledPreset && hasOutputPatch(patch) && patch.pattern === undefined) patch.pattern = 'solid';
+      return { ...update, patch };
+    });
     for (let index = 0; index < updates.length; index += 1) {
-      const expected = updates[index].patch.expectedRevision;
+      const expected = normalizedUpdates[index].patch.expectedRevision;
       if (expected !== undefined && expected !== existing[index].revision) {
         throw new ApiError(409, 'revision_conflict', 'The light changed since the revision supplied with this request.', {
           expectedRevision: expected,
@@ -537,23 +760,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }
 
-    // One clock value is shared by all browser renderers and WLED commands.
-    // Calls are dispatched together; WLED's timebase then removes visible
-    // phase drift caused by small per-device HTTP timing differences.
+    // One clock value is shared by all browser renderers and output drivers.
     const synchronizedAt = Date.now();
-    await Promise.all(
-      updates.map(async (update, index) => {
-        const light = existing[index];
-        if (light.kind === 'wled' && hasOutputPatch(update.patch)) {
-          await wled.apply(previewLight(light, update.patch), synchronizedAt);
-        }
-      }),
-    );
 
-    const dmxUpdates = updates.some((update, index) => existing[index].kind === 'dmx' && hasDmxOutputPatch(update.patch));
+    const dmxUpdates = normalizedUpdates.some((update, index) => existing[index].kind === 'dmx' && hasDmxOutputPatch(update.patch));
+    const artnetUpdates = normalizedUpdates.some((update, index) => existing[index].kind === 'artnet' && hasDmxOutputPatch(update.patch));
     if (dmxUpdates) {
       const allLights = await store.list();
-      const previewById = new Map(updates.map((update, index) => {
+      const previewById = new Map(normalizedUpdates.map((update, index) => {
         const preview = previewLight(existing[index], update.patch);
         if (effectClockChanges(existing[index], update.patch)) preview.state.patternStartedAt = synchronizedAt;
         return [update.id, preview] as const;
@@ -567,9 +781,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         logOptionalDmxFailure(error, 'Optional uDMX output failed; WebGlow state was still applied.');
       }
     }
+    if (artnetUpdates) {
+      const allLights = await store.list();
+      const previewById = new Map(normalizedUpdates.map((update, index) => {
+        const preview = previewLight(existing[index], update.patch);
+        if (effectClockChanges(existing[index], update.patch)) preview.state.patternStartedAt = synchronizedAt;
+        return [update.id, preview] as const;
+      }));
+      try {
+        await artnetOutput.apply(
+          allLights.map((light) => previewById.get(light.id) ?? light),
+          dmxProfiles.list(),
+          settings.getPublicSettings().artnetInterface,
+          allLights,
+        );
+        lastArtNetOutputWarning = undefined;
+      } catch (error) {
+        logOptionalArtNetFailure(error, 'Art-Net output failed; WebGlow state was still applied.');
+      }
+    }
 
-    return store.updateMany(
-      updates.map((update, index) => ({
+    const updated = await store.updateMany(
+      normalizedUpdates.map((update, index) => ({
         id: update.id,
         patch: update.patch.expectedRevision === undefined
           ? { ...update.patch, expectedRevision: existing[index].revision }
@@ -577,6 +810,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       })),
       synchronizedAt,
     );
+    const presetClears = normalizedUpdates.flatMap((update, index) => existing[index].kind === 'wled' && existing[index].wledPreset && hasOutputPatch(update.patch) ? [update.id] : []);
+    if (presetClears.length) await Promise.all(presetClears.map((id) => store.updateWledPreset(id, undefined)));
+    const currentLights = await Promise.all(updated.map(async (light) => await store.get(light.id) ?? light));
+    const currentById = new Map(currentLights.map((light) => [light.id, light]));
+    const clearPresetIds = new Set(presetClears);
+    normalizedUpdates.forEach((update) => {
+      const light = currentById.get(update.id);
+      if (light?.kind !== 'wled' || !hasOutputPatch(update.patch)) return;
+      void queueWledOutputCommand(light, () => wled.apply(light, synchronizedAt, clearPresetIds.has(light.id))).catch(() => undefined);
+    });
+    return currentLights;
   }
 
   async function applyDimmerAction(targetIds: 'all' | string[], input: ReturnType<typeof validateDimmerAction>): Promise<{ lights: LightResource[]; count: number }> {
@@ -605,6 +849,64 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { lights: updated, count: updated.length };
   }
 
+  function guestTargetMatches(guestTarget: HitResource['guestTarget'], light: LightResource): boolean {
+    if (!light.guest || guestTarget === undefined) return false;
+    return guestTarget === 'all' || light.guest.section === guestTarget.section;
+  }
+
+  function resolveTargetLights(ids: HitResource['ids'], lights: LightResource[], guestTarget?: HitResource['guestTarget'], excludedIds: readonly string[] = []): LightResource[] {
+    const selected = ids === 'all' ? lights
+      : ids === 'fixtures' ? lights.filter((light) => !light.guest)
+        : ids === 'guests' ? lights.filter((light) => light.guest)
+          : lights.filter((light) => ids.includes(light.id));
+    const dynamicGuests = guestTarget === undefined ? [] : lights.filter((light) => guestTargetMatches(guestTarget, light));
+    const selectedIds = new Set(selected.map((light) => light.id));
+    for (const light of dynamicGuests) selectedIds.add(light.id);
+    for (const id of excludedIds) selectedIds.delete(id);
+    return lights.filter((light) => selectedIds.has(light.id));
+  }
+
+  async function applyActiveGuestEffects(joinedLight: LightResource): Promise<void> {
+    if (!joinedLight.guest) return;
+    const lights = await store.list();
+    const lightById = new Map(lights.map((light) => [light.id, light]));
+    const currentGuest = lights.find((light) => light.id === joinedLight.id);
+    if (!currentGuest) return;
+    const now = Date.now();
+
+    for (const [hitId, run] of hitPlayback) {
+      if (run.fadeOutUntil !== null || now >= run.activeUntil || !resolveTargetLights(run.hit.ids, [currentGuest], run.hit.guestTarget, run.hit.excludedIds).length) continue;
+      if (!run.baseline.some((item) => item.id === currentGuest.id)) {
+        run.baseline.push({ id: currentGuest.id, patch: statePatchFromLight(currentGuest) });
+      }
+      const targets = resolveTargetLights(run.hit.ids, lights, run.hit.guestTarget, run.hit.excludedIds);
+      const ordered = await arrangeFixtureIds(targets.map((light) => light.id), run.hit.sweepInDirection ?? 'forward');
+      const count = Math.max(1, ordered.length);
+      const hasEffect = run.hit.state.pattern !== undefined && run.hit.state.pattern !== 'solid';
+      await updateLights(ordered.map((id, index) => ({
+        id,
+        patch: normalizeLegacyDefaultBluePatch(lightById.get(id) ?? currentGuest, { ...run.hit.state, on: true, fadeMs: 0, ...(hasEffect ? { phaseOffset: index / count } : {}) }),
+      })));
+      app.log.debug({ hitId, guestId: currentGuest.id }, 'Joined phone added to an active hit target.');
+    }
+
+    for (const [key, run] of timecodeTransientRuns) {
+      if (!resolveTargetLights(run.ids, [currentGuest], run.guestTarget).length) continue;
+      if (!run.baseline.some((item) => item.id === currentGuest.id)) {
+        run.baseline.push({ id: currentGuest.id, patch: statePatchFromLight(currentGuest) });
+      }
+      const targets = resolveTargetLights(run.ids, lights, run.guestTarget);
+      const ordered = await arrangeFixtureIds(targets.map((light) => light.id), 'forward');
+      const count = Math.max(1, ordered.length);
+      const hasEffect = run.patch.pattern !== undefined && run.patch.pattern !== 'solid';
+      await updateLights(ordered.map((id, index) => ({
+        id,
+        patch: normalizeLegacyDefaultBluePatch(lightById.get(id), { on: true, ...run.patch, ...(hasEffect ? { phaseOffset: index / count } : {}) }),
+      })));
+      app.log.debug({ transient: key, guestId: currentGuest.id }, 'Joined phone added to an active transient target.');
+    }
+  }
+
   async function applyActiveScalableCue(): Promise<void> {
     if (!activeScalableCueId) return;
     const scene = await scenes.get(activeScalableCueId);
@@ -616,14 +918,101 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const allLights = await store.list();
     const lights = scene.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights;
     const count = Math.max(1, lights.length);
+    const lightById = new Map(lights.map((light) => [light.id, light]));
     const ordered = await arrangeFixtureIds(lights.map((light) => light.id), scene.effectDirection ?? 'forward');
     await updateLights(ordered.map((id, index) => ({
       id,
-      patch: { ...scene.state, phaseOffset: index / count },
+      patch: normalizeLegacyDefaultBluePatch(lightById.get(id), { ...scene.state, phaseOffset: index / count }),
     })));
   }
 
-  async function applyCueOutput(scene: SceneResource): Promise<{ lights: LightResource[]; targetIds: string[] }> {
+  async function recomposeStackOutput(lightIds: string[], fadeMs?: number): Promise<LightResource[]> {
+    const stacks = new Map((await scenes.listStacks()).map((stack) => [stack.id, stack]));
+    const updated: LightResource[] = [];
+    for (const lightId of [...new Set(lightIds)]) {
+      const baseline = stackOutputBaselines.get(lightId);
+      if (!baseline) continue;
+      const light = await store.get(lightId);
+      if (!light) {
+        stackOutputBaselines.delete(lightId);
+        for (const layers of stackOutputLayers.values()) layers.delete(lightId);
+        continue;
+      }
+      const contributors = [...stackOutputLayers.entries()]
+        .map(([stackId, layers]) => ({ stack: stacks.get(stackId), layer: layers.get(lightId) }))
+        .filter((item): item is { stack: NonNullable<typeof item.stack>; layer: StackOutputLayer } => Boolean(item.stack && item.layer));
+      const composite: LightPatch = structuredClone(baseline);
+      const latestByField = new Map<string, { at: number; value: unknown }>();
+      for (const { layer } of contributors) {
+        for (const [field, at] of layer.fieldAt) {
+          if (field === 'on' || field === 'brightness' || field === 'fadeMs' || field === 'expectedRevision') continue;
+          const previous = latestByField.get(field);
+          if (!previous || at > previous.at) latestByField.set(field, { at, value: (layer.patch as Record<string, unknown>)[field] });
+        }
+      }
+      for (const [field, entry] of latestByField) (composite as Record<string, unknown>)[field] = entry.value;
+
+      const baselineLevel = baseline.on === false ? 0 : Math.max(0, Math.min(100, baseline.brightness ?? 100));
+      const levelFor = (layer: StackOutputLayer, master: number): number | undefined => {
+        const hasLevel = layer.fieldAt.has('on') || layer.fieldAt.has('brightness');
+        if (!hasLevel) return undefined;
+        const raw = layer.patch.on === false
+          ? 0
+          : layer.patch.brightness ?? (layer.patch.on === true ? 100 : baselineLevel);
+        return Math.max(0, Math.min(100, raw * (master / 100)));
+      };
+      const ltp = contributors
+        .filter(({ stack, layer }) => stack.mixMode !== 'htp' && levelFor(layer, 100) !== undefined)
+        .sort((left, right) => Math.max(right.layer.fieldAt.get('on') ?? 0, right.layer.fieldAt.get('brightness') ?? 0) - Math.max(left.layer.fieldAt.get('on') ?? 0, left.layer.fieldAt.get('brightness') ?? 0))[0];
+      let level = ltp
+        ? levelFor(ltp.layer, ltp.stack.master ?? 100) ?? baselineLevel
+        : baselineLevel;
+      for (const { stack, layer } of contributors) {
+        if (stack.mixMode !== 'htp') continue;
+        const htpLevel = levelFor(layer, stack.master ?? 100);
+        if (htpLevel !== undefined) level = Math.max(level, htpLevel);
+      }
+      composite.on = level > 0;
+      composite.brightness = level;
+      if (fadeMs !== undefined) composite.fadeMs = fadeMs;
+      const normalized = normalizeLegacyDefaultBluePatch(light, composite);
+      updated.push(...await updateLights([{ id: lightId, patch: normalized }]));
+      if (!contributors.length) stackOutputBaselines.delete(lightId);
+    }
+    return updated;
+  }
+
+  async function applyStackLayerPatch(stackId: string, updates: Array<{ id: string; patch: LightPatch }>): Promise<LightResource[]> {
+    let layers = stackOutputLayers.get(stackId);
+    if (!layers) {
+      layers = new Map();
+      stackOutputLayers.set(stackId, layers);
+    }
+    for (const { id, patch } of updates) {
+      const light = await store.get(id);
+      if (!light) continue;
+      if (!stackOutputBaselines.has(id)) stackOutputBaselines.set(id, statePatchFromLight(light));
+      const current = layers.get(id) ?? { patch: {}, fieldAt: new Map<string, number>() };
+      const nextPatch: LightPatch = { ...current.patch };
+      for (const [field, value] of Object.entries(patch)) {
+        if (field === 'fadeMs' || field === 'expectedRevision') continue;
+        (nextPatch as Record<string, unknown>)[field] = value;
+        current.fieldAt.set(field, ++stackOutputClock);
+      }
+      layers.set(id, { patch: nextPatch, fieldAt: current.fieldAt });
+    }
+    return recomposeStackOutput(updates.map((item) => item.id), updates[0]?.patch.fadeMs);
+  }
+
+  async function releaseStackOutput(stackId: string, fadeMs?: number): Promise<LightResource[]> {
+    const layers = stackOutputLayers.get(stackId);
+    if (!layers) return [];
+    const targetIds = [...layers.keys()];
+    stackOutputLayers.delete(stackId);
+    return recomposeStackOutput(targetIds, fadeMs);
+  }
+
+  async function applyCueOutput(scene: SceneResource, fadeMsOverride?: number): Promise<{ lights: LightResource[]; targetIds: string[] }> {
     const allLights = await store.list();
     const candidateIds = scene.ids === 'all'
       ? allLights.map((light) => light.id)
@@ -634,6 +1023,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const existing = await Promise.all(orderedTargetIds.map((lightId) => store.get(lightId)));
     const missing = orderedTargetIds.filter((_, index) => !existing[index]);
     if (missing.length) throw new ApiError(409, 'cue_targets_missing', 'This cue includes lights that no longer exist.', { ids: missing });
+    const targetById = new Map(existing.filter((light): light is LightResource => Boolean(light)).map((light) => [light.id, light]));
 
     const groups = {
       intensity: ['on', 'brightness'],
@@ -642,11 +1032,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       media: ['mediaUrl', 'mediaKind', 'mediaOpacity'],
     } as const;
     const basePatch: LightPatch = { ...scene.state };
+    if (fadeMsOverride !== undefined) basePatch.fadeMs = fadeMsOverride;
     const delayed: Array<{ patch: LightPatch; delayMs: number }> = [];
     for (const [groupName, fields] of Object.entries(groups) as Array<[keyof typeof groups, readonly string[]]>) {
       const timing = scene.attributeTimings?.[groupName];
       if (!timing) continue;
-      const patch: LightPatch = { fadeMs: timing.fadeMs };
+      const patch: LightPatch = { fadeMs: fadeMsOverride ?? timing.fadeMs };
       for (const field of fields) {
         if (Object.prototype.hasOwnProperty.call(scene.state, field)) {
           (patch as Record<string, unknown>)[field] = (scene.state as Record<string, unknown>)[field];
@@ -655,15 +1046,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       if (Object.keys(patch).some((key) => key !== 'fadeMs')) delayed.push({ patch, delayMs: (scene.delayMs ?? 0) + timing.delayMs });
     }
-    const baseFade = basePatch.fadeMs ?? 0;
+    const baseFade = fadeMsOverride ?? basePatch.fadeMs ?? 0;
     delete basePatch.fadeMs;
     const actions = [...(Object.keys(basePatch).length ? [{ patch: { ...basePatch, fadeMs: baseFade }, delayMs: scene.delayMs ?? 0 }] : []), ...delayed];
-    const generation = ++cueApplyGeneration;
+    const generation = (cueApplyGeneration.get(scene.stackId) ?? 0) + 1;
+    cueApplyGeneration.set(scene.stackId, generation);
     const run = async (patch: LightPatch) => {
       const hasEffect = patch.pattern !== undefined && patch.pattern !== 'solid';
-      await updateLights(orderedTargetIds.map((lightId, index) => ({
+      await applyStackLayerPatch(scene.stackId, orderedTargetIds.map((lightId, index) => ({
         id: lightId,
-        patch: { ...patch, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) },
+        patch: normalizeLegacyDefaultBluePatch(targetById.get(lightId), { ...patch, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) }),
       })));
     };
     const immediate = actions.filter((action) => action.delayMs === 0);
@@ -671,7 +1063,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     await Promise.all(immediate.map((action) => run(action.patch)));
     for (const action of later) {
       const timer = setTimeout(() => {
-        if (generation !== cueApplyGeneration) return;
+        if (generation !== cueApplyGeneration.get(scene.stackId)) return;
         void run(action.patch).catch((error) => app.log.error({ err: error, cueId: scene.id }, 'Delayed cue attribute could not be applied.'));
       }, action.delayMs);
       timer.unref?.();
@@ -679,30 +1071,66 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { lights: await store.list(), targetIds: orderedTargetIds };
   }
 
-  async function executeCue(scene: SceneResource, source: 'manual' | 'follow' | 'timecode' = 'manual'): Promise<LightResource[]> {
+  function scheduleCueFollow(stackId: string, cueId: string, delayMs: number): void {
+    const previous = followCueTimers.get(stackId);
+    if (previous) clearTimeout(previous);
+    followCueTimers.delete(stackId);
+    followCueDueAt.delete(stackId);
+    pausedCueFollows.delete(stackId);
+    const timer = setTimeout(() => {
+      followCueTimers.delete(stackId);
+      followCueDueAt.delete(stackId);
+      void scenes.get(cueId).then((followCue) => followCue ? executeCue(followCue, 'follow') : undefined)
+        .catch((error) => app.log.error({ err: error, cueId }, 'Cue follow could not be triggered.'));
+    }, delayMs);
+    timer.unref?.();
+    followCueTimers.set(stackId, timer);
+    followCueDueAt.set(stackId, Date.now() + delayMs);
+  }
+
+  function pauseCueFollow(stackId: string): boolean {
+    const timer = followCueTimers.get(stackId);
+    const cueId = activeCueByStack.get(stackId);
+    if (!timer || !cueId) return false;
+    clearTimeout(timer);
+    followCueTimers.delete(stackId);
+    const remainingMs = Math.max(0, (followCueDueAt.get(stackId) ?? Date.now()) - Date.now());
+    followCueDueAt.delete(stackId);
+    pausedCueFollows.set(stackId, { cueId, remainingMs });
+    return true;
+  }
+
+  async function resumeCueFollow(stackId: string): Promise<boolean> {
+    const paused = pausedCueFollows.get(stackId);
+    if (!paused) return false;
+    pausedCueFollows.delete(stackId);
+    const cue = await scenes.get(paused.cueId);
+    if (!cue?.followCueId) return false;
+    scheduleCueFollow(stackId, cue.followCueId, paused.remainingMs);
+    return true;
+  }
+
+  async function executeCue(scene: SceneResource, source: 'manual' | 'follow' | 'timecode' = 'manual', fadeMsOverride?: number): Promise<LightResource[]> {
     const previousFollow = followCueTimers.get(scene.stackId);
     if (previousFollow) clearTimeout(previousFollow);
     followCueTimers.delete(scene.stackId);
-    const { lights, targetIds } = await applyCueOutput(scene);
+    followCueDueAt.delete(scene.stackId);
+    pausedCueFollows.delete(scene.stackId);
+    const { lights, targetIds } = await applyCueOutput(scene, fadeMsOverride);
     activeCueByStack.set(scene.stackId, scene.id);
+    lastActiveCueStackId = scene.stackId;
+    releasedCueByStack.delete(scene.stackId);
     activeScalableCueId = (scene.ids === 'all' || scene.ids === 'guests') && scene.scaleEffect ? scene.id : null;
     await scenes.setActiveScalableCue(activeScalableCueId ?? undefined);
     await recordHistory({ action: source === 'follow' ? 'Cue follow' : 'Cue GO', summary: 'Ran Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
 
     if (scene.followCueId) {
-      const followId = scene.followCueId;
-      const timer = setTimeout(() => {
-        followCueTimers.delete(scene.stackId);
-        void scenes.get(followId).then((followCue) => followCue ? executeCue(followCue, 'follow') : undefined)
-          .catch((error) => app.log.error({ err: error, cueId: followId }, 'Cue follow could not be triggered.'));
-      }, scene.followDelayMs ?? 0);
-      timer.unref?.();
-      followCueTimers.set(scene.stackId, timer);
+      scheduleCueFollow(scene.stackId, scene.followCueId, scene.followDelayMs ?? 0);
     }
     return lights;
   }
 
-  async function stepCueStack(stackIdValue: unknown, direction: 1 | -1) {
+  async function stepCueStack(stackIdValue: unknown, direction: 1 | -1, fadeMsOverride?: number) {
     const stackId = validateCueStackId(stackIdValue);
     const stack = (await scenes.listStacks()).find((candidate) => candidate.id === stackId);
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
@@ -719,7 +1147,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ? direction > 0 ? 0 : ordered.length - 1
       : Math.max(0, Math.min(ordered.length - 1, activeIndex + direction));
     const scene = ordered[targetIndex];
-    const lights = await executeCue(scene);
+    const lights = await executeCue(scene, 'manual', fadeMsOverride);
     return { scene, lights, count: lights.length, index: targetIndex, total: ordered.length };
   }
 
@@ -738,14 +1166,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   function statePatchFromLight(light: LightResource): LightPatch {
-    return {
+    const legacyDefaultBlue = light.state.color.toUpperCase() === LEGACY_DEFAULT_PROGRAMMER_COLOR && light.state.pattern === 'solid';
+    const patch: LightPatch = {
       on: light.state.on,
       brightness: light.state.brightness,
-      color: light.state.color,
-      ...(light.state.colors ? { colors: [...light.state.colors] } : {}),
-      ...(light.state.colorTransition ? { colorTransition: light.state.colorTransition } : {}),
-      ...(light.state.colorTransitions ? { colorTransitions: [...light.state.colorTransitions] } : {}),
-      ...(light.state.colorStepMs === undefined ? {} : { colorStepMs: light.state.colorStepMs }),
+      color: legacyDefaultBlue ? '#FFFFFF' : light.state.color,
+      ...(legacyDefaultBlue ? { colors: null, colorTransition: 'snap', colorTransitions: null } : {
+        ...(light.state.colors ? { colors: [...light.state.colors] } : {}),
+        ...(light.state.colorTransition ? { colorTransition: light.state.colorTransition } : {}),
+        ...(light.state.colorTransitions ? { colorTransitions: [...light.state.colorTransitions] } : {}),
+      }),
+      ...(legacyDefaultBlue || light.state.colorStepMs === undefined ? {} : { colorStepMs: light.state.colorStepMs }),
       pattern: light.state.pattern,
       speed: light.state.speed,
       fadeMs: light.state.fadeMs,
@@ -755,6 +1186,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(light.state.mediaOpacity === undefined ? {} : { mediaOpacity: light.state.mediaOpacity }),
       ...(light.state.layers ? { layers: structuredClone(light.state.layers) } : {}),
     };
+    return sanitizeLightPatchForFixture(light, patch);
+  }
+
+  function normalizeLegacyDefaultBluePatch(light: LightResource | undefined, patch: LightPatch): LightPatch {
+    if (!light || light.state.color.toUpperCase() !== LEGACY_DEFAULT_PROGRAMMER_COLOR || light.state.pattern !== 'solid') return patch;
+    if (patch.color !== undefined || (Array.isArray(patch.colors) && patch.colors.length > 0)) return patch;
+    return { ...patch, color: '#FFFFFF', colors: null, colorTransition: 'snap', colorTransitions: null };
+  }
+
+  async function recordApiLightSnapshots(request: FastifyRequest, lights: LightResource[], label: string): Promise<void> {
+    if (!apiTimelineRecording?.active || !isExternalApiActionRequest(request) || !lights.length) return;
+    await recordExternalApiEvents(request, lights.map((light) => ({
+      type: 'snapshot',
+      label: `${label} · ${light.name}`,
+      ids: [light.id],
+      state: statePatchFromLight(light),
+    })));
   }
 
   async function chaseFixtureIds(chase: ChaseResource): Promise<string[]> {
@@ -876,6 +1324,75 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   }
 
+  function scheduleHitRelease(hitId: string, run: HitPlaybackRun, delayMs: number): void {
+    if (run.timer) clearTimeout(run.timer);
+    run.timer = setTimeout(() => {
+      run.timer = null;
+      void releaseHit(hitId).catch((error) => app.log.error({ err: error, hitId }, 'Hit release failed.'));
+    }, Math.max(0, delayMs));
+    run.timer.unref?.();
+  }
+
+  function clearHitSweepTimers(run: HitPlaybackRun): number {
+    for (const timer of run.sweepTimers) clearTimeout(timer);
+    run.sweepTimers = [];
+    run.sweepGeneration += 1;
+    return run.sweepGeneration;
+  }
+
+  function hitRunIsCurrent(hitId: string, run: HitPlaybackRun, generation: number): boolean {
+    return hitPlayback.get(hitId) === run && run.sweepGeneration === generation;
+  }
+
+  function enqueueHitPatches(hitId: string, run: HitPlaybackRun, generation: number, updates: Array<{ id: string; patch: LightPatch }>): Promise<void> {
+    if (!updates.length) return Promise.resolve();
+    const operation = run.patchQueue.catch(() => undefined).then(async () => {
+      if (!hitRunIsCurrent(hitId, run, generation)) return;
+      await updateLights(updates);
+    });
+    run.patchQueue = operation;
+    void operation.catch((error) => app.log.error({ err: error, hitId }, 'Hit sweep update failed.'));
+    return operation;
+  }
+
+  async function orderHitSweep(hitId: string, run: HitPlaybackRun, ids: string[], direction: EffectDirection): Promise<{ generation: number; ids: string[]; current: boolean }> {
+    const generation = clearHitSweepTimers(run);
+    const orderedIds = await arrangeFixtureIds(ids, direction);
+    return { generation, ids: orderedIds, current: hitRunIsCurrent(hitId, run, generation) };
+  }
+
+  function scheduleHitSweepUpdates(
+    hitId: string,
+    run: HitPlaybackRun,
+    generation: number,
+    ids: string[],
+    configuredSpreadMs: number,
+    patchById: Map<string, LightPatch>,
+  ): { startedAt: number; spreadMs: number; immediate: Promise<void> } {
+    const startedAt = Date.now();
+    const spreadMs = ids.length > 1 ? configuredSpreadMs : 0;
+    if (!ids.length) return { startedAt, spreadMs: 0, immediate: Promise.resolve() };
+    const update = (targetIds: string[]) => enqueueHitPatches(hitId, run, generation, targetIds.flatMap((id) => {
+      const patch = patchById.get(id);
+      return patch ? [{ id, patch }] : [];
+    }));
+    if (spreadMs <= 0) {
+      return { startedAt, spreadMs: 0, immediate: update(ids) };
+    }
+
+    const immediate = update([ids[0]]);
+    ids.slice(1).forEach((id, index) => {
+      const dueAt = startedAt + spreadMs * (index + 1) / (ids.length - 1);
+      const timer = setTimeout(() => {
+        run.sweepTimers = run.sweepTimers.filter((candidate) => candidate !== timer);
+        void update([id]);
+      }, Math.max(0, dueAt - Date.now()));
+      timer.unref?.();
+      run.sweepTimers.push(timer);
+    });
+    return { startedAt, spreadMs, immediate };
+  }
+
   async function triggerHit(hit: HitResource): Promise<{ active: boolean; policy: string }> {
     const existingRun = hitPlayback.get(hit.id);
     const now = Date.now();
@@ -885,41 +1402,124 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         existingRun.queue += 1;
         return { active: true, policy: hit.retriggerPolicy };
       }
-      if (hit.retriggerPolicy === 'extend') {
-        existingRun.activeUntil += hit.durationMs;
-        if (existingRun.timer) clearTimeout(existingRun.timer);
-        existingRun.timer = setTimeout(() => { void releaseHit(hit.id).catch((error) => app.log.error({ err: error, hitId: hit.id }, 'Hit release failed.')); }, Math.max(0, existingRun.activeUntil - now));
-        existingRun.timer.unref?.();
+      if (hit.retriggerPolicy === 'extend' && existingRun.fadeOutUntil === null) {
+        existingRun.hit = structuredClone(hit);
+        existingRun.fadeOutMs = hit.state.fadeMs ?? 0;
+        existingRun.sweepOutMs = hit.sweepOutMs ?? 0;
+        existingRun.sweepOutDirection = hit.sweepOutDirection ?? 'reverse';
+        existingRun.activeUntil = Math.max(existingRun.activeUntil, now) + hit.durationMs;
+        scheduleHitRelease(hit.id, existingRun, existingRun.activeUntil - now);
         return { active: true, policy: hit.retriggerPolicy };
       }
-      if (hit.retriggerPolicy === 'overlap') existingRun.activeUntil = Math.max(existingRun.activeUntil, now + hit.durationMs);
       if (existingRun.timer) clearTimeout(existingRun.timer);
+      existingRun.timer = null;
+      clearHitSweepTimers(existingRun);
+      existingRun.fadeOutUntil = null;
     }
-    const allLights = await store.list();
-    const selected = hit.ids === 'all' ? allLights : hit.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights.filter((light) => hit.ids.includes(light.id));
-    if (!selected.length) throw new ApiError(409, 'hit_empty', 'The hit has no connected fixtures to control.');
-    const baseline = existingRun?.baseline ?? selected.map((light) => ({ id: light.id, patch: statePatchFromLight(light) }));
-    const run = existingRun ?? { timer: null, activeUntil: 0, baseline, queue: 0 };
-    run.activeUntil = hit.retriggerPolicy === 'overlap' ? Math.max(run.activeUntil, now + hit.durationMs) : now + hit.durationMs;
-    run.baseline = baseline;
+
+    let allLights: LightResource[];
+    try {
+      allLights = await store.list();
+    } catch (error) {
+      if (existingRun) scheduleHitRelease(hit.id, existingRun, Math.max(0, existingRun.activeUntil - Date.now()));
+      throw error;
+    }
+    const selected = resolveTargetLights(hit.ids, allLights, hit.guestTarget, hit.excludedIds);
+    if (!selected.length) {
+      if (existingRun) scheduleHitRelease(hit.id, existingRun, Math.max(0, existingRun.activeUntil - Date.now()));
+      throw new ApiError(409, 'hit_empty', 'The hit has no connected fixtures to control.');
+    }
+    const baselineById = new Map((existingRun?.baseline ?? []).map((item) => [item.id, item]));
+    for (const light of selected) {
+      if (!baselineById.has(light.id)) baselineById.set(light.id, { id: light.id, patch: statePatchFromLight(light) });
+    }
+    const run = existingRun ?? {
+      timer: null,
+      activeUntil: 0,
+      hit: structuredClone(hit),
+      baseline: [],
+      queue: 0,
+      fadeOutMs: 0,
+      fadeOutUntil: null,
+      sweepOutMs: 0,
+      sweepOutDirection: 'reverse' as EffectDirection,
+      sweepTimers: [],
+      sweepGeneration: 0,
+      patchQueue: Promise.resolve(),
+    };
+    run.hit = structuredClone(hit);
+    const previousActiveUntil = run.activeUntil;
+    run.baseline = [...baselineById.values()];
+    run.fadeOutMs = hit.state.fadeMs ?? 0;
+    run.sweepOutMs = hit.sweepOutMs ?? 0;
+    run.sweepOutDirection = hit.sweepOutDirection ?? 'reverse';
+    run.fadeOutUntil = null;
+    if (run.timer) clearTimeout(run.timer);
+    run.timer = null;
     hitPlayback.set(hit.id, run);
-    await updateLights(selected.map((light) => ({ id: light.id, patch: { on: true, ...hit.state, fadeMs: hit.state.fadeMs ?? 0 } })));
-    run.timer = setTimeout(() => { void releaseHit(hit.id).catch((error) => app.log.error({ err: error, hitId: hit.id }, 'Hit release failed.')); }, Math.max(0, run.activeUntil - now));
-    run.timer.unref?.();
+    const requestedSweepInMs = hit.sweepInMs ?? 0;
+    const provisionalSweepMs = selected.length > 1 ? requestedSweepInMs : 0;
+    const provisionalEnd = now + provisionalSweepMs + hit.durationMs;
+    run.activeUntil = existingRun && hit.retriggerPolicy === 'overlap'
+      ? Math.max(previousActiveUntil, provisionalEnd)
+      : provisionalEnd;
+    const ordered = await orderHitSweep(hit.id, run, selected.map((light) => light.id), hit.sweepInDirection ?? 'forward');
+    if (!ordered.current) return { active: true, policy: hit.retriggerPolicy };
+    const orderedIndex = new Map(ordered.ids.map((id, index) => [id, index]));
+    const hasEffect = hit.state.pattern !== undefined && hit.state.pattern !== 'solid';
+    const patchById = new Map(selected.map((light) => [light.id, normalizeLegacyDefaultBluePatch(light, {
+      ...hit.state,
+      on: true,
+      fadeMs: 0,
+      ...(hasEffect ? { phaseOffset: (orderedIndex.get(light.id) ?? 0) / Math.max(1, ordered.ids.length) } : {}),
+    })]));
+    const scheduled = scheduleHitSweepUpdates(hit.id, run, ordered.generation, ordered.ids, requestedSweepInMs, patchById);
+    await scheduled.immediate;
+    if (!hitRunIsCurrent(hit.id, run, ordered.generation)) return { active: true, policy: hit.retriggerPolicy };
+    run.activeUntil = Math.max(run.activeUntil, scheduled.startedAt + scheduled.spreadMs + hit.durationMs);
+    scheduleHitRelease(hit.id, run, run.activeUntil - Date.now());
     return { active: true, policy: hit.retriggerPolicy };
   }
 
   async function releaseHit(hitId: string): Promise<void> {
     const run = hitPlayback.get(hitId);
     if (!run) return;
-    const remaining = Math.max(0, run.activeUntil - Date.now());
-    if (remaining > 0) {
-      run.timer = setTimeout(() => { void releaseHit(hitId).catch((error) => app.log.error({ err: error, hitId }, 'Hit release failed.')); }, remaining);
-      run.timer.unref?.();
+    let releaseGeneration = run.sweepGeneration;
+    if (run.timer) {
+      clearTimeout(run.timer);
+      run.timer = null;
+    }
+    if (run.fadeOutUntil === null) {
+      const remaining = Math.max(0, run.activeUntil - Date.now());
+      if (remaining > 0) {
+        scheduleHitRelease(hitId, run, remaining);
+        return;
+      }
+      const generation = clearHitSweepTimers(run);
+      releaseGeneration = generation;
+      const plannedSpanMs = run.baseline.length > 1 ? run.sweepOutMs : 0;
+      run.fadeOutUntil = Date.now() + plannedSpanMs + run.fadeOutMs;
+      const existingIds = new Set((await store.list()).map((light) => light.id));
+      const baseline = run.baseline.filter((item) => existingIds.has(item.id));
+      const orderedIds = await arrangeFixtureIds(baseline.map((item) => item.id), run.sweepOutDirection);
+      if (!hitRunIsCurrent(hitId, run, generation)) return;
+      const baselineById = new Map(baseline.map((item) => [item.id, { ...item.patch, fadeMs: run.fadeOutMs }]));
+      const scheduled = scheduleHitSweepUpdates(hitId, run, generation, orderedIds, run.sweepOutMs, baselineById);
+      run.fadeOutUntil = scheduled.startedAt + scheduled.spreadMs + run.fadeOutMs;
+      await scheduled.immediate;
+    }
+    const fadeRemaining = Math.max(0, run.fadeOutUntil - Date.now());
+    if (fadeRemaining > 0) {
+      scheduleHitRelease(hitId, run, fadeRemaining);
       return;
     }
-    const existing = new Set((await store.list()).map((light) => light.id));
-    await updateLights(run.baseline.filter((item) => existing.has(item.id)).map((item) => ({ id: item.id, patch: item.patch })));
+    await run.patchQueue.catch((error) => app.log.error({ err: error, hitId }, 'Hit restore queue failed.'));
+    if (!hitRunIsCurrent(hitId, run, releaseGeneration)) return;
+    if (run.fadeOutUntil !== null && Date.now() < run.fadeOutUntil) {
+      scheduleHitRelease(hitId, run, run.fadeOutUntil - Date.now());
+      return;
+    }
+    clearHitSweepTimers(run);
     hitPlayback.delete(hitId);
     if (run.queue > 0) {
       const hit = (timecode.get().hits ?? []).find((candidate) => candidate.id === hitId);
@@ -933,18 +1533,207 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   }
 
-  async function applyTimecodeTransient(key: string, patch: LightPatch, durationMs: number, elapsedMs = 0, targetIds: 'all' | 'guests' | string[] = 'all'): Promise<void> {
+  function sequenceEventTimeMs(event: TimedCueEvent, sequence: TimecodeSequence): number {
+    if (Number.isFinite(event.timeMs)) return Math.max(0, event.timeMs!);
+    return Math.max(0, event.frame * 1_000 / getRateInfo(timecode.get().frameRate).actual);
+  }
+
+  function clearSequenceTimers(run: SequencePlaybackRun): void {
+    run.timers.forEach((timer) => clearTimeout(timer));
+    run.timers = [];
+  }
+
+  async function triggerSequenceEvent(sequence: TimecodeSequence, event: TimedCueEvent): Promise<void> {
+    const type = event.type ?? 'cue';
+    if (type === 'cue') {
+      const scene = event.cueId ? await scenes.get(validateSceneId(event.cueId)) : undefined;
+      if (!scene) throw new ApiError(404, 'cue_not_found', 'A cue in this song timeline no longer exists.');
+      await executeCue(scene, 'timecode');
+      return;
+    }
+    if (type === 'stack') {
+      const stackId = validateCueStackId(event.stackId);
+      const stack = (await scenes.listStacks()).find((candidate) => candidate.id === stackId);
+      const firstCueId = stack?.timelineEvents?.find((item) => item.cueId)?.cueId ?? stack?.cueOrder[0];
+      const scene = firstCueId ? await scenes.get(firstCueId) : undefined;
+      if (!scene) throw new ApiError(409, 'cue_stack_empty', 'A cue stack in this song timeline no longer has any cues.');
+      await executeCue(scene, 'timecode');
+      return;
+    }
+    if (type === 'chase') {
+      const chase = (timecode.get().chases ?? []).find((item) => item.id === event.chaseId);
+      if (!chase) throw new ApiError(404, 'chase_not_found', 'A chase in this song timeline no longer exists.');
+      await startChase(chase);
+      return;
+    }
+    if (type === 'hit') {
+      const hit = (timecode.get().hits ?? []).find((item) => item.id === event.hitId);
+      if (!hit) throw new ApiError(404, 'hit_not_found', 'A HIT in this song timeline no longer exists.');
+      await triggerHit(hit);
+      return;
+    }
+    if (type === 'snapshot') {
+      const snapshot = validateBatchLightPatch({ ids: event.ids, state: event.state });
+      const lights = await store.list();
+      const targets = snapshot.ids === 'all' ? lights : lights.filter((light) => snapshot.ids.includes(light.id));
+      await updateLights(targets.map((light) => ({ id: light.id, patch: snapshot.state })));
+      return;
+    }
+    if (type === 'blackout' || type === 'flash') {
+      const patch: LightPatch = type === 'blackout'
+        ? { on: false, fadeMs: 0 }
+        : { on: true, brightness: 100, color: '#FFFFFF', pattern: 'solid', fadeMs: 0 };
+      const durationMs = Math.max(0, Number(event.durationMs) || 0);
+      if (durationMs > 0) await applyTimecodeTransient(`sequence:${sequence.id}:${event.id}`, patch, durationMs, 0, event.ids ?? 'all');
+      else await updateLights((await store.list()).map((light) => ({ id: light.id, patch })));
+    }
+  }
+
+  function getSequencePlaybackState(sequenceId: string): Record<string, unknown> {
+    const run = sequencePlaybackRuns.get(sequenceId);
+    if (!run) return { sequenceId, status: 'stopped', positionMs: 0, queuedEvents: 0 };
+    const positionMs = run.status === 'playing' ? Math.max(0, Date.now() - run.startedAt) : run.positionMs;
+    return { sequenceId, status: run.status, positionMs, queuedEvents: run.queuedEvents };
+  }
+
+  function startSequencePlayback(sequence: TimecodeSequence, positionMs: number): Record<string, unknown> {
+    const previous = sequencePlaybackRuns.get(sequence.id);
+    if (previous) clearSequenceTimers(previous);
+    const durationMs = Math.max(0, Number(sequence.durationMs) || 0, ...sequence.events.map((event) => sequenceEventTimeMs(event, sequence)));
+    const startAt = Math.max(0, Math.min(86_400_000, positionMs));
+    const events = [...sequence.events]
+      .map((event) => ({ event, at: sequenceEventTimeMs(event, sequence) }))
+      .filter((item) => item.at >= startAt)
+      .sort((left, right) => left.at - right.at);
+    const run: SequencePlaybackRun = {
+      sequenceId: sequence.id,
+      status: 'playing',
+      positionMs: startAt,
+      startedAt: Date.now() - startAt,
+      timers: [],
+      queuedEvents: events.length,
+      dispatchQueue: Promise.resolve(),
+    };
+    sequencePlaybackRuns.set(sequence.id, run);
+    for (const { event, at } of events) {
+      const timer = setTimeout(() => {
+        if (sequencePlaybackRuns.get(sequence.id) !== run || run.status !== 'playing') return;
+        run.queuedEvents = Math.max(0, run.queuedEvents - 1);
+        run.dispatchQueue = run.dispatchQueue.then(() => triggerSequenceEvent(sequence, event))
+          .catch((error) => app.log.error({ err: error, sequenceId: sequence.id, eventId: event.id }, 'A song timeline event could not be triggered.'));
+      }, Math.max(0, at - startAt));
+      timer.unref?.();
+      run.timers.push(timer);
+    }
+    const completion = setTimeout(() => {
+      if (sequencePlaybackRuns.get(sequence.id) !== run || run.status !== 'playing') return;
+      run.status = 'completed';
+      run.positionMs = Math.max(startAt, durationMs);
+      run.timers = [];
+    }, Math.max(0, durationMs - startAt));
+    completion.unref?.();
+    run.timers.push(completion);
+    return getSequencePlaybackState(sequence.id);
+  }
+
+  function controlSequencePlayback(sequence: TimecodeSequence, action: 'go' | 'pause' | 'resume' | 'stop', positionMs = 0): Record<string, unknown> {
+    const run = sequencePlaybackRuns.get(sequence.id);
+    if (action === 'go') return startSequencePlayback(sequence, positionMs);
+    if (action === 'pause') {
+      if (!run || run.status !== 'playing') return getSequencePlaybackState(sequence.id);
+      run.positionMs = Math.max(0, Date.now() - run.startedAt);
+      run.status = 'paused';
+      clearSequenceTimers(run);
+      return getSequencePlaybackState(sequence.id);
+    }
+    if (action === 'resume') {
+      return startSequencePlayback(sequence, run?.status === 'paused' ? run.positionMs : positionMs);
+    }
+    if (run) {
+      clearSequenceTimers(run);
+      run.status = 'stopped';
+      run.positionMs = 0;
+      run.queuedEvents = 0;
+    }
+    return getSequencePlaybackState(sequence.id);
+  }
+
+  async function controlPlaybackFader(fader: PlaybackFaderResource, action: string, input: { fadeMs?: number; master?: number } = {}): Promise<Record<string, unknown>> {
+    if (fader.targetType === 'stack') {
+      const stack = (await scenes.listStacks()).find((candidate) => candidate.id === fader.targetId);
+      if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The fader’s cue stack no longer exists.');
+      if (action === 'go' || action === 'back') {
+        const result = await stepCueStack(stack.id, action === 'go' ? 1 : -1, input.fadeMs);
+        return { fader, ...result };
+      }
+      if (action === 'pause') return { fader, paused: pauseCueFollow(stack.id) };
+      if (action === 'resume') return { fader, resumed: await resumeCueFollow(stack.id) };
+      if (action === 'release') {
+        const activeCueId = activeCueByStack.get(stack.id);
+        const followTimer = followCueTimers.get(stack.id);
+        if (followTimer) clearTimeout(followTimer);
+        followCueTimers.delete(stack.id);
+        followCueDueAt.delete(stack.id);
+        pausedCueFollows.delete(stack.id);
+        cueApplyGeneration.set(stack.id, (cueApplyGeneration.get(stack.id) ?? 0) + 1);
+        const released = await releaseStackOutput(stack.id, input.fadeMs);
+        if (activeCueId) releasedCueByStack.set(stack.id, activeCueId);
+        if (activeCueId && activeScalableCueId === activeCueId) {
+          activeScalableCueId = null;
+          await scenes.setActiveScalableCue(undefined);
+        }
+        return { fader, released: true, lights: released };
+      }
+      if (action === 'intensity') {
+        if (input.master === undefined || !Number.isFinite(input.master) || input.master < 0 || input.master > 100) throw new ApiError(400, 'invalid_master', 'master must be a percentage from 0 to 100.');
+        const updatedStack = await scenes.updateStack(stack.id, { master: input.master });
+        const targetIds = [...(stackOutputLayers.get(stack.id)?.keys() ?? [])];
+        const lights = targetIds.length ? await recomposeStackOutput(targetIds) : [];
+        return { fader, stack: updatedStack, lights };
+      }
+      throw new ApiError(400, 'invalid_fader_action', 'Cue-stack faders support go, back, pause, resume, release, or intensity.');
+    }
+
+    const hit = (timecode.get().hits ?? []).find((candidate) => candidate.id === fader.targetId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The fader’s HIT no longer exists.');
+    if (action === 'trigger' || action === 'go') return { fader, hit, ...(await triggerHit(hit)) };
+    if (action === 'release' || action === 'back') {
+      const run = hitPlayback.get(hit.id);
+      if (run) run.activeUntil = Date.now();
+      await releaseHit(hit.id);
+      return { fader, hit, released: true };
+    }
+    throw new ApiError(400, 'invalid_fader_action', 'HIT faders support trigger and release.');
+  }
+
+  async function applyTimecodeTransient(
+    key: string,
+    patch: LightPatch,
+    durationMs: number,
+    elapsedMs = 0,
+    targetIds: HitResource['ids'] = 'all',
+    guestTarget?: HitResource['guestTarget'],
+  ): Promise<void> {
     const existingRun = timecodeTransientRuns.get(key);
     const lights = await store.list();
-    const selectedLights = targetIds === 'all' ? lights : targetIds === 'guests' ? lights.filter((light) => light.guest) : lights.filter((light) => targetIds.includes(light.id));
+    const selectedLights = resolveTargetLights(targetIds, lights, guestTarget);
     const baseline = existingRun?.baseline ?? selectedLights.map((light) => ({ id: light.id, patch: statePatchFromLight(light) }));
     if (existingRun?.timer) clearTimeout(existingRun.timer);
     if (existingRun) timecodeTransientRuns.delete(key);
     const remainingMs = Math.max(0, durationMs - elapsedMs);
     if (durationMs > 0 && remainingMs <= 0) return;
-    await updateLights(selectedLights.map((light) => ({ id: light.id, patch: { on: true, ...patch, fadeMs: patch.fadeMs ?? 0 } })));
+    await updateLights(selectedLights.map((light) => ({
+      id: light.id,
+      patch: normalizeLegacyDefaultBluePatch(light, { on: true, ...patch, fadeMs: patch.fadeMs ?? 0 }),
+    })));
     if (durationMs <= 0) return;
-    const run = { timer: null as NodeJS.Timeout | null, baseline };
+    const run = {
+      timer: null as NodeJS.Timeout | null,
+      baseline,
+      patch: structuredClone(patch),
+      ids: structuredClone(targetIds),
+      ...(guestTarget === undefined ? {} : { guestTarget: structuredClone(guestTarget) }),
+    };
     run.timer = setTimeout(() => {
       timecodeTransientRuns.delete(key);
       void store.list().then((current) => {
@@ -1053,13 +1842,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     for (const chaseId of [...chasePlayback.keys()]) await stopChase(chaseId, true);
     for (const [hitId, run] of hitPlayback) {
       if (run.timer) clearTimeout(run.timer);
+      clearHitSweepTimers(run);
+      await run.patchQueue.catch((error) => app.log.error({ err: error, hitId }, 'Hit playback queue could not be stopped for reconstruction.'));
       await updateLights(run.baseline.map((item) => ({ id: item.id, patch: item.patch })));
       hitPlayback.delete(hitId);
     }
 
     const lights = await store.list();
     const patches = new Map<string, LightPatch>();
-    const activeEffects: Array<{ key: string; atMs: number; patch: LightPatch; durationMs: number; elapsedMs: number; ids: 'all' | 'guests' | string[] }> = [];
+    const activeEffects: Array<{ key: string; atMs: number; patch: LightPatch; durationMs: number; elapsedMs: number; ids: HitResource['ids']; guestTarget?: HitResource['guestTarget'] }> = [];
     const activeChases: Array<{ chase: ChaseResource; elapsedMs: number; atMs: number }> = [];
     const knownLightIds = new Set(lights.map((light) => light.id));
     const targetIds = (ids: SceneResource['ids']): string[] => ids === 'all' ? lights.map((light) => light.id) : ids === 'guests' ? lights.filter((light) => light.guest).map((light) => light.id) : ids.filter((id) => knownLightIds.has(id));
@@ -1081,7 +1872,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         activeEffects.push({ key: `timecode:${event.id}`, atMs: action.atMs, patch: { on: true, brightness: 100, color: '#FFFFFF', pattern: 'solid', fadeMs: 0 }, durationMs: Number(event.durationMs) || 1_000, elapsedMs, ids: 'all' });
       } else if (type === 'hit' && event.hitId) {
         const hit = (program.hits ?? []).find((candidate) => candidate.id === event.hitId);
-        if (hit) activeEffects.push({ key: `timecode-hit:${event.id}`, atMs: action.atMs, patch: hit.state, durationMs: hit.durationMs, elapsedMs, ids: hit.ids });
+        if (hit) activeEffects.push({ key: `timecode-hit:${event.id}`, atMs: action.atMs, patch: hit.state, durationMs: hit.durationMs, elapsedMs, ids: hit.ids, ...(hit.guestTarget === undefined ? {} : { guestTarget: hit.guestTarget }) });
       } else if (type === 'chase' && event.chaseId) {
         const chase = (program.chases ?? []).find((candidate) => candidate.id === event.chaseId);
         if (!chase) continue;
@@ -1091,10 +1882,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (chase.infinite || elapsedMs < totalDurationMs) activeChases.push({ chase, elapsedMs, atMs: action.atMs });
       }
     }
-    const updated = await updateLights([...patches.entries()].map(([id, patch]) => ({ id, patch })));
+    const lightById = new Map(lights.map((light) => [light.id, light]));
+    const updated = await updateLights([...patches.entries()].map(([id, patch]) => ({
+      id,
+      patch: normalizeLegacyDefaultBluePatch(lightById.get(id), patch),
+    })));
     for (const chase of activeChases) await startChase(chase.chase, chase.elapsedMs);
     for (const effect of activeEffects.sort((left, right) => left.atMs - right.atMs)) {
-      await applyTimecodeTransient(effect.key, effect.patch, effect.durationMs, effect.elapsedMs, effect.ids);
+      await applyTimecodeTransient(effect.key, effect.patch, effect.durationMs, effect.elapsedMs, effect.ids, effect.guestTarget);
     }
     return updated.length ? await store.list() : [];
   }
@@ -1179,7 +1974,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof ApiError) {
-      if (error.statusCode === 401) reply.header('WWW-Authenticate', 'Bearer');
+      if (error.statusCode === 401 && request.headers['x-webglow-console'] !== 'true') {
+        reply.header('WWW-Authenticate', 'Bearer');
+      }
       void reply.status(error.statusCode).send({
         error: {
           code: error.code,
@@ -1209,9 +2006,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.addHook('onClose', async () => {
     if (guestExpiryTimer) clearInterval(guestExpiryTimer);
     await cloudflared.stop();
-    await Promise.all([store.close(), settings.close(), scenes.close(), history.close(), timecode.close(), dmxOutput.close()]);
+    await Promise.all([store.close(), settings.close(), scenes.close(), history.close(), timecode.close(), dmxOutput.close(), artnetOutput.close()]);
   });
-  app.addHook('onListen', async () => cloudflared.autoStart());
+  app.addHook('onListen', async () => {
+    await cloudflared.autoStart();
+    const fixtures = await store.list();
+    if (fixtures.some((light) => light.kind === 'artnet' && light.artnet)) {
+      try {
+        await artnetOutput.apply(fixtures, dmxProfiles.list(), settings.getPublicSettings().artnetInterface);
+        lastArtNetOutputWarning = undefined;
+      } catch (error) {
+        logOptionalArtNetFailure(error, 'Art-Net fixtures are saved, but output could not be started.');
+      }
+    }
+  });
 
   await app.register(multipart, { limits: { files: 1, fileSize: 40 * 1024 * 1024, fields: 2 } });
   await app.register(cookie);
@@ -1223,27 +2031,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(websocket);
   await app.register(fastifyStatic, { root: config.staticRoot, prefix: '/', index: false });
 
-  app.get('/', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/setup', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/playback', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/monitor', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/timelines', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/settings', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
-  app.get('/join', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('join.html'));
+  app.get('/', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('join.html'));
+  app.get('/admin', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
+  app.get('/admin/*', async (_request, reply) => reply.type('text/html; charset=utf-8').sendFile('app.html'));
+  app.get('/join', async (_request, reply) => reply.redirect('/', 308));
+  app.get('/setup', async (_request, reply) => reply.redirect('/admin/setup', 308));
+  app.get('/playback', async (_request, reply) => reply.redirect('/admin/playback', 308));
+  app.get('/monitor', async (_request, reply) => reply.redirect('/admin/monitor', 308));
+  app.get('/timelines', async (_request, reply) => reply.redirect('/admin/timelines', 308));
+  app.get('/settings', async (_request, reply) => reply.redirect('/admin/settings', 308));
   app.get('/healthz', async () => ({ status: 'ok' }));
 
   app.get('/api/v1/info', async () => ({
     name: 'webglow',
     apiVersion: 'v1',
-    portalPath: '/',
-    setupPath: '/setup',
+    portalPath: '/admin',
+    guestJoinPath: '/',
+    setupPath: '/admin/setup',
     portalAuthentication: 'username-password-session',
     controllerBearerTokenConfigured: Boolean(configuredApiToken()),
     capabilities: {
       patterns: [...PATTERNS],
       effectDirections: ['forward', 'reverse', 'front-to-back', 'back-to-front', 'diagonal-left', 'diagonal-right', 'center-out', 'edges-in', 'random'],
-      fixtureKinds: ['display', 'wled', 'dmx'],
+      fixtureKinds: ['display', 'wled', 'dmx', 'artnet'],
       dmx: { adapter: 'uDMX USB', universeChannels: 512, fixtureProfiles: '/api/v1/dmx/profiles', patchAddresses: '1-512' },
+      artnet: { protocol: 'Art-Net 4 ArtDmx', transport: 'UDP 6454', universeRange: '0-32767', networkInterfaceSetting: '/api/v1/settings' },
       media: ['jpeg', 'png', 'webp', 'gif', 'mp4', 'webm'],
       commandHistory: [...HISTORY_RETENTIONS],
       scalableCueEffects: true,
@@ -1262,14 +2074,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
   }));
 
-  app.get('/api/v1/auth/status', async (request) => {
+  app.get('/api/v1/auth/status', async (request, reply) => {
     const session = sessionFor(request);
-    return {
+    return reply.header('Cache-Control', 'no-store').send({
       setupRequired: portalAuth.setupRequired(),
       authenticated: Boolean(session),
       ...(session ? { username: session.username } : {}),
       passwordResetConfigured: portalAuth.passwordResetConfigured(),
-    };
+    });
   });
 
   app.post<{ Body: unknown }>('/api/v1/auth/setup', async (request, reply) => {
@@ -1280,7 +2092,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     rejectKeys(body, ['username', 'password']);
     const result = await portalAuth.setup(validateUsername(body.username), validatePassword(body.password));
     setSessionCookie(reply, request, result.sessionId);
-    return reply.status(201).send({ username: result.username });
+    return reply.status(201).header('Cache-Control', 'no-store').send({ username: result.username });
   });
 
   app.post<{ Body: unknown }>('/api/v1/auth/login', async (request, reply) => {
@@ -1291,7 +2103,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     rejectKeys(body, ['username', 'password']);
     const result = await portalAuth.login(validateUsername(body.username), validatePassword(body.password));
     setSessionCookie(reply, request, result.sessionId);
-    return { username: result.username };
+    return reply.header('Cache-Control', 'no-store').send({ username: result.username });
   });
 
   app.post('/api/v1/auth/logout', async (request, reply) => {
@@ -1401,6 +2213,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get('/api/v1/settings', async (request) => {
     requireControllerAccess(request);
     const publicSettings = settings.getPublicSettings();
+    const allLights = await store.list();
+    const configuredFixtureIds = new Set(allLights.filter((light) => !light.guest).map((light) => light.id));
+    publicSettings.fixtureGroups = publicSettings.fixtureGroups.map((group) => ({ ...group, fixtureIds: group.fixtureIds.filter((id) => configuredFixtureIds.has(id)) }));
+    publicSettings.fixturePages = publicSettings.fixturePages.map((page) => ({ ...page, placements: page.placements.filter((placement) => configuredFixtureIds.has(placement.fixtureId)) }));
     let localCaFingerprint: string | undefined;
     if (config.httpsEnabled && !config.tlsCertFile) {
       try {
@@ -1503,7 +2319,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const previousRetention = settings.getPublicSettings().historyRetention;
     const body = asRecord(request.body, 'The request body');
-    rejectKeys(body, ['publicBaseUrl', 'guestRegistrationEnabled', 'historyRetention', 'guestAutoRemoveEnabled', 'guestInactivityHours', 'guestRememberHours', 'autoRefreshDevices', 'seatSections', 'virtualSubsectionsEnabled', 'virtualSubsectionsCount', 'fixtureSortMode', 'fixtureOrder']);
+    rejectKeys(body, ['publicBaseUrl', 'guestRegistrationEnabled', 'historyRetention', 'guestAutoRemoveEnabled', 'guestInactivityHours', 'guestRememberHours', 'autoRefreshDevices', 'seatSections', 'virtualSubsectionsEnabled', 'virtualSubsectionsCount', 'fixtureSortMode', 'fixtureOrder', 'fixturePages', 'guestControlMode', 'artnetInterface']);
     if (!Object.keys(body).length) {
       throw new ApiError(400, 'invalid_request', 'Provide a setting to update.');
     }
@@ -1549,6 +2365,68 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (body.fixtureOrder !== undefined && (!Array.isArray(body.fixtureOrder) || body.fixtureOrder.length > 512 || !body.fixtureOrder.every((id) => typeof id === 'string' && id.length <= 64) || new Set(body.fixtureOrder as string[]).size !== body.fixtureOrder.length)) {
       throw new ApiError(400, 'invalid_request', 'fixtureOrder must be an array of fixture IDs.', { field: 'fixtureOrder' });
     }
+    if (body.guestControlMode !== undefined && !['individual', 'scalable'].includes(body.guestControlMode as string)) {
+      throw new ApiError(400, 'invalid_request', 'guestControlMode must be individual or scalable.', { field: 'guestControlMode' });
+    }
+    if (body.artnetInterface !== undefined) {
+      if (typeof body.artnetInterface !== 'string' || !body.artnetInterface || body.artnetInterface.length > 128 || body.artnetInterface.trim() !== body.artnetInterface || /[\u0000-\u001f]/.test(body.artnetInterface)) {
+        throw new ApiError(400, 'invalid_request', 'artnetInterface must be "auto" or an available network interface name.', { field: 'artnetInterface' });
+      }
+      if (body.artnetInterface !== ARTNET_AUTO_INTERFACE && !listArtNetNetworkInterfaces().some((item) => item.name === body.artnetInterface)) {
+        throw new ApiError(400, 'artnet_interface_unavailable', `Network interface "${body.artnetInterface}" is not currently available.`, { field: 'artnetInterface' });
+      }
+    }
+    let fixturePages: FixturePageResource[] | undefined;
+    if (body.fixturePages !== undefined) {
+      if (!Array.isArray(body.fixturePages) || body.fixturePages.length < 1 || body.fixturePages.length > 12) {
+        throw new ApiError(400, 'invalid_request', 'fixturePages must contain between 1 and 12 pages.', { field: 'fixturePages' });
+      }
+      fixturePages = body.fixturePages.map((entry, pageIndex) => {
+        const page = asRecord(entry, `fixturePages[${pageIndex}]`);
+        rejectKeys(page, ['id', 'name', 'placements']);
+        const id = typeof page.id === 'string' ? page.id : '';
+        const name = typeof page.name === 'string' ? page.name.trim() : '';
+        if (!/^page-[a-zA-Z0-9_-]{1,48}$/.test(id)) throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].id must be a short page identifier.`);
+        if (!name || name.length > 60) throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].name must contain 1–60 characters.`);
+        if (!Array.isArray(page.placements) || page.placements.length > 512) throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].placements must contain at most 512 fixture placements.`);
+        const placements = page.placements.map((placementValue, placementIndex) => {
+          const placement = asRecord(placementValue, `fixturePages[${pageIndex}].placements[${placementIndex}]`);
+          rejectKeys(placement, ['fixtureId', 'x', 'y', 'width', 'height']);
+          if (typeof placement.fixtureId !== 'string') throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].placements[${placementIndex}].fixtureId must be a fixture ID.`);
+          const fixtureId = validateLightId(placement.fixtureId);
+          if (typeof placement.x !== 'number' || !Number.isFinite(placement.x) || placement.x < 0 || placement.x > 90 || typeof placement.y !== 'number' || !Number.isFinite(placement.y) || placement.y < 0 || placement.y > 20_000) {
+            throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].placements[${placementIndex}] x must be 0–90 and y must be 0–20000.`);
+          }
+          if (placement.width !== undefined && (typeof placement.width !== 'number' || !Number.isFinite(placement.width) || placement.width < 12 || placement.width > 100)) {
+            throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].placements[${placementIndex}].width must be 12–100 percent.`);
+          }
+          if (placement.height !== undefined && (typeof placement.height !== 'number' || !Number.isFinite(placement.height) || placement.height < 80 || placement.height > 600)) {
+            throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}].placements[${placementIndex}].height must be 80–600 pixels.`);
+          }
+          return { fixtureId, x: placement.x, y: placement.y, ...(placement.width === undefined ? {} : { width: placement.width }), ...(placement.height === undefined ? {} : { height: placement.height }) };
+        });
+        if (new Set(placements.map((placement) => placement.fixtureId)).size !== placements.length) {
+          throw new ApiError(400, 'invalid_request', `fixturePages[${pageIndex}] cannot contain the same fixture twice.`);
+        }
+        return { id, name, placements };
+      });
+      if (new Set(fixturePages.map((page) => page.id)).size !== fixturePages.length || new Set(fixturePages.map((page) => page.name.toLocaleLowerCase())).size !== fixturePages.length) {
+        throw new ApiError(400, 'invalid_request', 'Fixture page IDs and names must be unique.');
+      }
+      const availableLights = await store.list();
+      const configuredFixtureIds = new Set(availableLights.filter((light) => !light.guest).map((light) => light.id));
+      const guestFixtureIds = new Set(availableLights.filter((light) => light.guest).map((light) => light.id));
+      for (const page of fixturePages) {
+        for (const placement of page.placements) {
+          if (guestFixtureIds.has(placement.fixtureId)) {
+            throw new ApiError(400, 'guest_fixture_in_layout', 'Phone-screen fixtures are managed in the separate Joined phones panel, not in configured fixture pages.', { fixtureId: placement.fixtureId });
+          }
+          if (!configuredFixtureIds.has(placement.fixtureId)) {
+            throw new ApiError(404, 'light_not_found', 'A fixture page placement refers to a configured fixture that does not exist.', { fixtureId: placement.fixtureId });
+          }
+        }
+      }
+    }
     const updated = await settings.updatePublicSettings({
       ...(Object.hasOwn(body, 'publicBaseUrl') ? { publicBaseUrl: validatePublicBaseUrl(body.publicBaseUrl) } : {}),
       ...(Object.hasOwn(body, 'guestRegistrationEnabled') ? { guestRegistrationEnabled: body.guestRegistrationEnabled as boolean } : {}),
@@ -1562,8 +2440,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(body.virtualSubsectionsCount === undefined ? {} : { virtualSubsectionsCount: body.virtualSubsectionsCount as number }),
       ...(body.fixtureSortMode === undefined ? {} : { fixtureSortMode: body.fixtureSortMode as 'id' | 'seat' | 'custom' }),
       ...(body.fixtureOrder === undefined ? {} : { fixtureOrder: body.fixtureOrder as string[] }),
+      ...(fixturePages === undefined ? {} : { fixturePages }),
+      ...(body.guestControlMode === undefined ? {} : { guestControlMode: body.guestControlMode as 'individual' | 'scalable' }),
+      ...(body.artnetInterface === undefined ? {} : { artnetInterface: body.artnetInterface as string }),
     });
     if (updated.historyRetention !== previousRetention) await history.setRetention(updated.historyRetention);
+    if (body.artnetInterface !== undefined) {
+      await artnetOutput.setInterface(updated.artnetInterface);
+    }
     return { ...updated, publicBaseUrl: publicBaseUrl(request) };
   });
 
@@ -1626,9 +2510,90 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { program: timecode.get() };
   });
 
+  app.get('/api/v1/timecode/recording/state', async (request) => {
+    requireControllerAccess(request);
+    return { recording: apiRecordingPublicState() };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/timecode/recording/start', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The timecode recording request');
+    rejectKeys(body, ['sequenceId', 'clockMode', 'startFrame', 'endFrame']);
+    if (typeof body.sequenceId !== 'string' || !body.sequenceId.trim()) throw new ApiError(400, 'invalid_timecode_recording', 'sequenceId must identify a saved song timeline.');
+    if (body.clockMode !== 'internal' && body.clockMode !== 'ltc') throw new ApiError(400, 'invalid_timecode_recording', 'clockMode must be "internal" or "ltc".');
+    const program = timecode.get();
+    const sequence = program.sequences.find((candidate) => candidate.id === body.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    const maximumFrame = getRateInfo(program.frameRate).nominal * 86_400;
+    const startFrame = body.startFrame === undefined ? 0 : Number(body.startFrame);
+    const endFrame = body.endFrame === undefined ? undefined : Number(body.endFrame);
+    if (!Number.isFinite(startFrame) || startFrame < 0 || startFrame > maximumFrame || (endFrame !== undefined && (!Number.isFinite(endFrame) || endFrame <= startFrame || endFrame > maximumFrame))) {
+      throw new ApiError(400, 'invalid_timecode_recording', 'startFrame and endFrame must be valid positions within the one-day timeline.');
+    }
+    apiTimelineRecording = {
+      active: true,
+      sequenceId: sequence.id,
+      clockMode: body.clockMode,
+      frameRate: program.frameRate,
+      anchorFrame: startFrame,
+      anchorAt: Date.now(),
+      ...(endFrame === undefined ? {} : { endFrame }),
+      eventIds: new Set(),
+    };
+    return { recording: apiRecordingPublicState() };
+  });
+
+  app.post<{ Body: unknown }>('/api/v1/timecode/recording/position', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The timecode recording position');
+    rejectKeys(body, ['frame']);
+    const recording = apiTimelineRecording;
+    if (!recording?.active || recording.clockMode !== 'ltc') throw new ApiError(409, 'timecode_recording_not_armed', 'Start an LTC timecode recording before updating its position.');
+    const frame = Number(body.frame);
+    const maximumFrame = getRateInfo(recording.frameRate).nominal * 86_400;
+    if (!Number.isFinite(frame) || frame < 0 || frame > maximumFrame) throw new ApiError(400, 'invalid_timecode_recording', 'frame must be a valid LTC position within the one-day timeline.');
+    recording.anchorFrame = frame;
+    recording.anchorAt = Date.now();
+    return { recording: apiRecordingPublicState() };
+  });
+
+  app.post('/api/v1/timecode/recording/stop', async (request) => {
+    requireControllerAccess(request);
+    const recording = apiTimelineRecording;
+    if (recording?.active) {
+      const position = apiRecordingPosition(recording);
+      recording.anchorFrame = position.frame;
+      recording.anchorAt = Date.now();
+      recording.active = false;
+    }
+    await apiTimelineWriteQueue.catch(() => undefined);
+    return { recording: apiRecordingPublicState() };
+  });
+
+  app.get<{ Params: { sequenceId: string } }>('/api/v1/timecode/sequences/:sequenceId/playback', async (request) => {
+    requireControllerAccess(request);
+    const sequence = timecode.get().sequences.find((candidate) => candidate.id === request.params.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    return { sequence: { id: sequence.id, name: sequence.name }, playback: getSequencePlaybackState(sequence.id) };
+  });
+
+  app.post<{ Params: { sequenceId: string }; Body: unknown }>('/api/v1/timecode/sequences/:sequenceId/playback', async (request) => {
+    requireControllerAccess(request);
+    const sequence = timecode.get().sequences.find((candidate) => candidate.id === request.params.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    const body = request.body === undefined ? {} : asRecord(request.body, 'The song timeline playback action');
+    rejectKeys(body, ['action', 'positionMs']);
+    const action = body.action === undefined ? 'go' : body.action;
+    if (action !== 'go' && action !== 'pause' && action !== 'resume' && action !== 'stop') throw new ApiError(400, 'invalid_timecode_action', 'action must be go, pause, resume, or stop.');
+    const positionMs = body.positionMs === undefined ? 0 : Number(body.positionMs);
+    if (!Number.isFinite(positionMs) || positionMs < 0 || positionMs > 86_400_000) throw new ApiError(400, 'invalid_timecode_position', 'positionMs must be between 0 and 86,400,000.');
+    const playback = controlSequencePlayback(sequence, action, positionMs);
+    return { sequence: { id: sequence.id, name: sequence.name }, playback };
+  });
+
   app.put<{ Body: unknown }>('/api/v1/timecode/program', async (request) => {
     requireControllerAccess(request);
-    const program = validateTimecodeProgram(request.body);
+    const program = validateTimecodeProgram(preserveRecordedApiEvents(validateTimecodeProgram(request.body)));
     const cueList = await scenes.list();
     const stackList = await scenes.listStacks();
     const availableCues = new Set(cueList.map((scene) => scene.id));
@@ -1653,6 +2618,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const missingHitIds = [...new Set([...events, ...stackTimelineEvents].filter((event) => event.type === 'hit').map((event) => event.hitId!).filter((id) => !availableHits.has(id)))];
     if (missingHitIds.length) throw new ApiError(404, 'timecode_hit_not_found', 'The timecode program refers to one-shot effects that no longer exist.', { hitIds: missingHitIds });
     const saved = await timecode.replace(program);
+    const activeSequenceIds = new Set(saved.sequences.map((sequence) => sequence.id));
+    await settings.retainSequenceTriggerTokens(activeSequenceIds);
+    for (const [sequenceId, run] of sequencePlaybackRuns) {
+      if (activeSequenceIds.has(sequenceId)) continue;
+      clearSequenceTimers(run);
+      run.status = 'stopped';
+      run.positionMs = 0;
+      run.queuedEvents = 0;
+    }
+    const retainedFaders = settings.getPublicSettings().playbackFaders.filter((fader) =>
+      fader.targetType === 'stack' ? availableStacks.has(fader.targetId) : availableHits.has(fader.targetId));
+    if (retainedFaders.length !== settings.getPublicSettings().playbackFaders.length) await settings.updatePlaybackFaders(retainedFaders);
     await recordHistory({ action: 'Timecode edit', summary: 'Updated timecode timelines', fixtureIds: [] });
     return { program: saved };
   });
@@ -1708,6 +2685,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     rejectKeys(body, ['action']);
     const action = body.action;
     if (!['go', 'pause', 'stop', 'reverse', 'next', 'previous', 'speed-up', 'slow-down', 'tap', 'flash', 'release'].includes(action as string)) throw new ApiError(400, 'invalid_chase_action', 'Choose a supported chase playback action.');
+    const wasPlaying = chasePlayback.has(chaseId);
     if (action === 'stop' || action === 'release') await stopChase(chaseId, true);
     else if (action === 'pause') {
       const playback = chasePlayback.get(chaseId);
@@ -1740,6 +2718,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         else await applyChaseStep(chaseId);
       }
     }
+    if (action === 'go' || (!wasPlaying && action !== 'stop' && action !== 'release' && action !== 'pause')) {
+      await recordExternalApiEvents(request, [{ type: 'chase', chaseId: chase.id, label: 'Chase · ' + chase.name }]);
+    }
     return { playback: chasePlayback.has(chaseId) ? (chasePlayback.get(chaseId)!.paused ? 'paused' : 'playing') : 'stopped' };
   });
 
@@ -1751,11 +2732,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.post<{ Body: unknown }>('/api/v1/hits', async (request, reply) => {
     requireControllerAccess(request);
     const current = timecode.get();
-    const next = validateTimecodeProgram({ ...current, hits: [...(current.hits ?? []), request.body] });
+    const body = asRecord(request.body, 'The HIT request');
+    const state = asRecord(body.state, 'The HIT state');
+    const colorEnabled = body.colorEnabled === undefined
+      ? Object.hasOwn(state, 'color') || (Array.isArray(state.colors) && state.colors.length > 0)
+      : body.colorEnabled;
+    const next = validateTimecodeProgram({ ...current, hits: [...(current.hits ?? []), { ...body, colorEnabled }] });
     const hit = next.hits!.at(-1)!;
     if (current.hits?.some((item) => item.id === hit.id)) throw new ApiError(409, 'hit_already_exists', 'A hit with this ID already exists.');
     await timecode.replace(next);
-    await recordHistory({ action: 'Hit create', summary: 'Created hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    await recordHistory({ action: 'Hit create', summary: 'Created hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'fixtures' || hit.ids === 'guests' ? [] : hit.ids });
     return reply.status(201).send({ hit });
   });
 
@@ -1766,8 +2752,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const existing = (current.hits ?? []).find((hit) => hit.id === hitId);
     if (!existing) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
     const body = asRecord(request.body, 'The request body');
-    rejectKeys(body, ['name', 'stackId', 'sourceCueId', 'ids', 'state', 'durationMs', 'retriggerPolicy', 'shortcut', 'notes']);
-    const next = validateTimecodeProgram({ ...current, hits: current.hits!.map((hit) => hit.id === hitId ? { ...hit, ...body, updatedAt: new Date().toISOString() } : hit) });
+    rejectKeys(body, ['name', 'stackId', 'sourceCueId', 'ids', 'guestTarget', 'excludedIds', 'colorEnabled', 'state', 'stateMode', 'durationMs', 'sweepInMs', 'sweepInDirection', 'sweepOutMs', 'sweepOutDirection', 'retriggerPolicy', 'shortcut', 'notes']);
+    const stateMode = body.stateMode;
+    if (stateMode !== undefined && stateMode !== 'merge' && stateMode !== 'replace') throw new ApiError(400, 'invalid_hit_update', 'stateMode must be "merge" or "replace".');
+    const { stateMode: _stateMode, ...fields } = body;
+    const update = fields.colorEnabled === undefined && fields.state !== undefined
+      ? (() => {
+        const state = asRecord(fields.state, 'The HIT state');
+        const hasColor = Object.hasOwn(state, 'color') || (Array.isArray(state.colors) && state.colors.length > 0);
+        return hasColor || stateMode !== 'merge' ? { ...fields, colorEnabled: hasColor } : fields;
+      })()
+      : fields;
+    for (const key of ['stackId', 'sourceCueId', 'guestTarget', 'sweepInMs', 'sweepInDirection', 'sweepOutMs', 'sweepOutDirection', 'shortcut'] as const) {
+      if (update[key] === null) update[key] = undefined;
+    }
+    const next = validateTimecodeProgram({ ...current, hits: current.hits!.map((hit) => hit.id === hitId ? {
+      ...hit,
+      ...update,
+      ...(update.state === undefined ? {} : { state: stateMode === 'merge' ? { ...hit.state, ...update.state as object } : update.state }),
+      updatedAt: new Date().toISOString(),
+    } : hit) });
     await timecode.replace(next);
     return { hit: next.hits!.find((hit) => hit.id === hitId) };
   });
@@ -1779,20 +2783,85 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
     const run = hitPlayback.get(hitId);
     if (run?.timer) clearTimeout(run.timer);
+    if (run) clearHitSweepTimers(run);
     hitPlayback.delete(hitId);
     await timecode.removeHit(hitId);
+    await settings.setHitTriggerToken(hitId, undefined);
+    await settings.updatePlaybackFaders(settings.getPublicSettings().playbackFaders.filter((fader) => fader.targetType !== 'hit' || fader.targetId !== hitId));
     await scenes.pruneStackTimelineEvents((event) => event.type !== 'hit' || event.hitId !== hitId);
-    await recordHistory({ action: 'Hit delete', summary: 'Deleted hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    await recordHistory({ action: 'Hit delete', summary: 'Deleted hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'fixtures' || hit.ids === 'guests' ? [] : hit.ids });
     return reply.status(204).send();
   });
 
-  app.post<{ Params: { hitId: string } }>('/api/v1/hits/:hitId/trigger', async (request) => {
-    requireControllerAccess(request);
+  app.post<{ Params: { hitId: string }; Body: unknown }>('/api/v1/hits/:hitId/trigger', async (request) => {
+    const body = request.body === undefined ? {} : asRecord(request.body, 'The HIT trigger request');
+    rejectKeys(body, ['triggerToken']);
+    const controllerAuthorized = hasControllerAccess(request);
+    let freeShowAuthorized = false;
+    if (!controllerAuthorized && (settings.hasPortalAccount() || configuredApiToken())) {
+      const triggerToken = body.triggerToken === undefined ? undefined : validateManagedToken(body.triggerToken, 'triggerToken');
+      const expectedToken = settings.getHitTriggerToken(request.params.hitId);
+      if (!expectedToken || !triggerToken || !hasValidToken(triggerToken, expectedToken)) {
+        throw new ApiError(401, 'unauthorized', 'Sign in, provide a valid Bearer token, or provide this HIT’s FreeShow trigger key.');
+      }
+      freeShowAuthorized = true;
+    }
     const hit = (timecode.get().hits ?? []).find((item) => item.id === request.params.hitId);
     if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
     const result = await triggerHit(hit);
-    await recordHistory({ action: 'Hit trigger', summary: 'Triggered hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'guests' ? [] : hit.ids });
+    await recordHistory({ action: 'Hit trigger', summary: 'Triggered hit ' + hit.name, fixtureIds: hit.ids === 'all' || hit.ids === 'fixtures' || hit.ids === 'guests' ? [] : hit.ids });
+    await recordExternalApiEvents(request, [{ type: 'hit', hitId: hit.id, durationMs: hit.durationMs, label: 'Hit · ' + hit.name }], freeShowAuthorized);
     return result;
+  });
+
+  app.get<{ Params: { hitId: string } }>('/api/v1/hits/:hitId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const hit = (timecode.get().hits ?? []).find((item) => item.id === request.params.hitId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    const token = settings.getHitTriggerToken(hit.id);
+    return reply.header('Cache-Control', 'no-store').send({ configured: Boolean(token), token: token ?? '' });
+  });
+
+  app.post<{ Params: { hitId: string } }>('/api/v1/hits/:hitId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const hit = (timecode.get().hits ?? []).find((item) => item.id === request.params.hitId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    const token = randomBytes(32).toString('hex');
+    await settings.setHitTriggerToken(hit.id, token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token });
+  });
+
+  app.delete<{ Params: { hitId: string } }>('/api/v1/hits/:hitId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const hit = (timecode.get().hits ?? []).find((item) => item.id === request.params.hitId);
+    if (!hit) throw new ApiError(404, 'hit_not_found', 'The one-shot effect was not found.');
+    await settings.setHitTriggerToken(hit.id, undefined);
+    return reply.status(204).header('Cache-Control', 'no-store').send();
+  });
+
+  app.get<{ Params: { sequenceId: string } }>('/api/v1/timecode/sequences/:sequenceId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const sequence = timecode.get().sequences.find((candidate) => candidate.id === request.params.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    const token = settings.getSequenceTriggerToken(sequence.id);
+    return reply.header('Cache-Control', 'no-store').send({ configured: Boolean(token), token: token ?? '' });
+  });
+
+  app.post<{ Params: { sequenceId: string } }>('/api/v1/timecode/sequences/:sequenceId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const sequence = timecode.get().sequences.find((candidate) => candidate.id === request.params.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    const token = randomBytes(32).toString('hex');
+    await settings.setSequenceTriggerToken(sequence.id, token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token });
+  });
+
+  app.delete<{ Params: { sequenceId: string } }>('/api/v1/timecode/sequences/:sequenceId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    const sequence = timecode.get().sequences.find((candidate) => candidate.id === request.params.sequenceId);
+    if (!sequence) throw new ApiError(404, 'timecode_sequence_not_found', 'The selected song timeline does not exist.');
+    await settings.setSequenceTriggerToken(sequence.id, undefined);
+    return reply.status(204).header('Cache-Control', 'no-store').send();
   });
 
   app.get('/api/v1/macros', async (request) => {
@@ -1844,6 +2913,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!targets.length) throw new ApiError(409, 'macro_empty', 'The macro has no connected fixtures to control.');
     const updated = await updateLights(targets.map((light) => ({ id: light.id, patch: macro.state })));
     await recordHistory({ action: 'Macro trigger', summary: 'Triggered macro ' + macro.name, fixtureIds: targets.map((light) => light.id) });
+    await recordApiLightSnapshots(request, updated, 'API macro · ' + macro.name);
     return { macro, lights: updated, count: updated.length };
   });
 
@@ -1856,6 +2926,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const scene = await scenes.get(validateSceneId(body.cueId));
       if (!scene) throw new ApiError(404, 'cue_not_found', 'The timecode event cue was not found.');
       const lights = await executeCue(scene, 'timecode');
+      await recordExternalApiEvents(request, [{ type: 'cue', cueId: scene.id, label: 'Cue · ' + scene.name }]);
       return { type, scene, lights };
     }
     if (type === 'stack') {
@@ -1865,24 +2936,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const firstCueId = stack.timelineEvents?.find((event) => event.cueId)?.cueId ?? stack.cueOrder[0];
       const scene = firstCueId ? await scenes.get(firstCueId) : undefined;
       if (!scene) throw new ApiError(409, 'cue_stack_empty', 'The cue stack has no cues to trigger.');
-      return { type, scene, lights: await executeCue(scene, 'timecode') };
+      const lights = await executeCue(scene, 'timecode');
+      await recordExternalApiEvents(request, [{ type: 'stack', stackId, label: 'Stack · ' + stack.name }]);
+      return { type, scene, lights };
     }
     if (type === 'chase') {
       const chase = (timecode.get().chases ?? []).find((item) => item.id === body.chaseId);
       if (!chase) throw new ApiError(404, 'chase_not_found', 'The timecode event chase was not found.');
       await startChase(chase);
+      await recordExternalApiEvents(request, [{ type: 'chase', chaseId: chase.id, label: 'Chase · ' + chase.name }]);
       return { type, playback: 'playing' };
     }
     if (type === 'hit') {
       const hit = (timecode.get().hits ?? []).find((item) => item.id === body.hitId);
       if (!hit) throw new ApiError(404, 'hit_not_found', 'The timecode event hit was not found.');
-      return { type, ...(await triggerHit(hit)) };
+      const result = await triggerHit(hit);
+      await recordExternalApiEvents(request, [{ type: 'hit', hitId: hit.id, durationMs: hit.durationMs, label: 'Hit · ' + hit.name }]);
+      return { type, ...result };
     }
     if (type === 'snapshot') {
       const snapshot = validateBatchLightPatch({ ids: body.ids, state: body.state });
       const lights = await store.list();
       const targets = snapshot.ids === 'all' ? lights : lights.filter((light) => snapshot.ids.includes(light.id));
       const updated = await updateLights(targets.map((light) => ({ id: light.id, patch: snapshot.state })));
+      await recordExternalApiEvents(request, [{ type: 'snapshot', ids: snapshot.ids, state: snapshot.state, label: 'API output snapshot' }]);
       return { type, lights: updated, count: updated.length };
     }
     if (type === 'blackout' || type === 'flash') {
@@ -1894,6 +2971,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         : { on: true, brightness: 100, color: '#FFFFFF', pattern: 'solid', fadeMs: 0 };
       if (durationMs > 0) await applyTimecodeTransient(`timecode:${eventId}`, state, durationMs);
       else await updateLights((await store.list()).map((light) => ({ id: light.id, patch: state })));
+      await recordExternalApiEvents(request, [{ type, durationMs, label: type === 'blackout' ? 'Blackout' : 'Flash' }]);
       return { type, active: true, durationMs };
     }
     throw new ApiError(400, 'invalid_timecode_event', 'Choose a cue, stack, chase, hit, blackout, flash, or output snapshot event.');
@@ -2014,8 +3092,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ...(followDelayMs === undefined ? {} : { followDelayMs }), ...(scaleEffect === undefined ? {} : { scaleEffect }),
         ...(effectDirection === undefined ? {} : { effectDirection }),
       })),
-      cueStacks: referencedStacks.map(({ id, name, cueOrder, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
+      cueStacks: referencedStacks.map(({ id, name, cueOrder, mixMode, master, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
         id, name, cueOrder: cueOrder.filter((cueId) => cueIds.has(cueId)),
+        ...(mixMode === undefined ? {} : { mixMode }), ...(master === undefined ? {} : { master }),
         ...(timelineEvents === undefined ? {} : { timelineEvents }), ...(timelineDurationMs === undefined ? {} : { timelineDurationMs }),
         ...(loop === undefined ? {} : { loop }), ...(loopCount === undefined ? {} : { loopCount }), ...(followStackId === undefined ? {} : { followStackId }),
       })),
@@ -2095,6 +3174,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         const cueOrder = stack.cueOrder.map((cueId) => cueMap.get(cueId)).filter((cueId): cueId is string => Boolean(cueId));
         await scenes.reorderCues(mappedStackId, cueOrder);
         await scenes.updateStack(mappedStackId, {
+          ...(stack.mixMode === undefined ? {} : { mixMode: stack.mixMode }),
+          ...(stack.master === undefined ? {} : { master: stack.master }),
           ...(stack.timelineEvents ? { timelineEvents: stack.timelineEvents.map((event) => ({
             ...event,
             ...(event.cueId ? { cueId: cueMap.get(event.cueId) ?? event.cueId } : {}),
@@ -2161,6 +3242,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         hits,
         macros,
       });
+      const importedHitIds = new Set((imported.timecode.hits ?? [])
+        .map((hit) => hitMap.get(hit.id))
+        .filter((id): id is string => Boolean(id)));
+      stripLegacyDefaultBlueFromHits(program, importedHitIds);
       await timecode.replace(program);
       await recordHistory({ action: 'Show import', summary: 'Imported show ' + importedShow.name, fixtureIds: [] });
       return { showId, name: importedShow.name, cues: addedCueIds.length, cueStacks: addedStackIds.length, placements: segments.length };
@@ -2182,10 +3267,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       format: SHOWFILE_FORMAT,
       version: 1,
       exportedAt: new Date().toISOString(),
-      fixtures: fixtures.map(({ id, name, fixtureNumber, kind, wled, dmx, state }) => ({
+      fixtures: fixtures.map(({ id, name, fixtureNumber, kind, wled, dmx, artnet, state }) => ({
         id, name, ...(fixtureNumber === undefined ? {} : { fixtureNumber }), kind,
         ...(wled ? { wled } : {}),
         ...(dmx ? { dmx } : {}),
+        ...(artnet ? { artnet } : {}),
         state: {
           on: state.on,
           brightness: state.brightness,
@@ -2217,8 +3303,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         ...(scaleEffect === undefined ? {} : { scaleEffect }),
         ...(effectDirection === undefined ? {} : { effectDirection }),
       })),
-      cueStacks: (await scenes.listStacks()).map(({ id, name, cueOrder, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
+      cueStacks: (await scenes.listStacks()).map(({ id, name, cueOrder, mixMode, master, timelineEvents, timelineDurationMs, loop, loopCount, followStackId }) => ({
         id, name, cueOrder,
+        ...(mixMode === undefined ? {} : { mixMode }),
+        ...(master === undefined ? {} : { master }),
         ...(timelineEvents === undefined ? {} : { timelineEvents }),
         ...(timelineDurationMs === undefined ? {} : { timelineDurationMs }),
         ...(loop === undefined ? {} : { loop }),
@@ -2314,6 +3402,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         },
       };
     });
+    stripLegacyDefaultBlueFromHits(imported.timecode);
 
     const previousFixtures = (await store.list()).filter((light) => !light.guest);
     const previousScenes = await scenes.list();
@@ -2324,7 +3413,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const applyImport = async (): Promise<void> => {
       const results = await Promise.allSettled([
         store.replaceConfiguredLights(fixtures),
-        scenes.replaceAll(importedScenes, imported.stacks),
+        scenes.replaceAll(importedScenes, imported.stacks, { stripLegacyDefaultBlue: true }),
         timecode.replace(imported.timecode),
         settings.updatePublicSettings(imported.settings),
         dmxProfiles.replaceCustom(imported.dmxProfiles),
@@ -2351,15 +3440,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       throw error;
     }
 
+    await settings.retainSequenceTriggerTokens(new Set(imported.timecode.sequences.map((sequence) => sequence.id)));
+    const importedStackIds = new Set(imported.stacks.map((stack) => stack.id));
+    const importedHitIds = new Set((imported.timecode.hits ?? []).map((hit) => hit.id));
+    await settings.updatePlaybackFaders(settings.getPublicSettings().playbackFaders.filter((fader) =>
+      fader.targetType === 'stack' ? importedStackIds.has(fader.targetId) : importedHitIds.has(fader.targetId)));
+    for (const [sequenceId, run] of sequencePlaybackRuns) {
+      if (imported.timecode.sequences.some((sequence) => sequence.id === sequenceId)) continue;
+      clearSequenceTimers(run);
+      run.status = 'stopped';
+      run.positionMs = 0;
+      run.queuedEvents = 0;
+    }
     activeScalableCueId = null;
     historyBaseline = new Map((await store.list()).map((light) => [light.id, historyLightState(light)]));
     undoTransitions.length = 0;
     redoTransitions.length = 0;
     const timestamp = Date.now();
-    const wledResults = await Promise.allSettled(fixtures.filter((light) => light.kind === 'wled').map((light) => wled.apply(light, timestamp)));
+    const wledResults = await Promise.allSettled(fixtures.filter((light) => light.kind === 'wled').map((light) =>
+      queueWledOutputCommand(light, () => wled.apply(light, timestamp)),
+    ));
     const wledFailures = wledResults.filter((result) => result.status === 'rejected').length;
     const dmxResults = await Promise.allSettled([dmxOutput.apply(fixtures, dmxProfiles.list())]);
     const dmxFailures = dmxResults.filter((result) => result.status === 'rejected').length;
+    const artnetResults = await Promise.allSettled([artnetOutput.apply(fixtures, dmxProfiles.list(), settings.getPublicSettings().artnetInterface)]);
+    const artnetFailures = artnetResults.filter((result) => result.status === 'rejected').length;
     await recordHistory({ action: 'Showfile load', summary: 'Loaded showfile with ' + importedScenes.length + ' cues', fixtureIds: fixtures.map((light) => light.id) });
     return {
       loaded: true,
@@ -2371,6 +3476,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       missingMedia: unavailableMedia.size,
       wledFailures,
       dmxFailures,
+      artnetFailures,
     };
   });
 
@@ -2390,6 +3496,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         kind: MEDIA_TYPES[MEDIA_CONTENT_TYPES[extname(entry.name).toLowerCase()]].kind,
         sizeBytes: info.size,
         updatedAt: info.mtime.toISOString(),
+        ...(BUILT_IN_MEDIA_PRESETS.some((preset) => preset.id === entry.name) ? {
+          name: BUILT_IN_MEDIA_PRESETS.find((preset) => preset.id === entry.name)!.name,
+          builtIn: true,
+        } : {}),
       };
     }));
     return { assets: assets.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)) };
@@ -2424,6 +3534,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.delete<{ Params: { assetId: string } }>('/api/v1/media/:assetId', async (request, reply) => {
     requireControllerAccess(request);
     const id = request.params.assetId;
+    if (BUILT_IN_MEDIA_PRESETS.some((preset) => preset.id === id)) {
+      throw new ApiError(409, 'built_in_media', 'Built-in media presets cannot be deleted.');
+    }
     if (!/^[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm)$/i.test(id)) {
       throw new ApiError(400, 'invalid_media_id', 'The media ID is invalid.');
     }
@@ -2533,6 +3646,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
     await recordHistory({ action: 'Guest join', summary: displayName + ' registered a light', fixtureIds: [light.id] });
     await applyActiveScalableCue().catch((error: unknown) => app.log.warn({ err: error }, 'Guest registration succeeded but the active scalable cue could not be refreshed.'));
+    await applyActiveGuestEffects((await store.get(light.id)) ?? light).catch((error: unknown) => app.log.warn({ err: error, guestId: light.id }, 'Guest registration succeeded but an active dynamic effect could not be applied.'));
     return reply.status(201).send({ light: publicGuestLight((await store.get(light.id)) ?? light), displayPath: displayPath(light.id), guestSessionToken });
   });
 
@@ -2557,6 +3671,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const status = await dmxOutput.status();
     const fixtures = (await store.list()).filter((light) => light.kind === 'dmx');
     return { ...status, patchedFixtures: fixtures.length, channelCount: 512 };
+  });
+
+  app.get('/api/v1/artnet/status', async (request) => {
+    requireControllerAccess(request);
+    return artnetOutput.status(await store.list(), settings.getPublicSettings().artnetInterface);
+  });
+
+  app.post('/api/v1/artnet/discover', async (request) => {
+    requireControllerAccess(request);
+    const result = await artnetOutput.discover(settings.getPublicSettings().artnetInterface);
+    return { ...result, status: artnetOutput.status(await store.list(), settings.getPublicSettings().artnetInterface) };
   });
 
   app.get('/api/v1/dmx/profiles', async (request) => {
@@ -2585,6 +3710,25 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { light, ...(outputWarning ? { outputWarning } : {}) };
   });
 
+  app.patch<{ Params: { lightId: string }; Body: unknown }>('/api/v1/lights/:lightId/artnet-patch', async (request) => {
+    requireControllerAccess(request);
+    const id = validateLightId(request.params.lightId);
+    const current = await store.get(id);
+    if (!current) throw new ApiError(404, 'light_not_found', `No light exists with ID "${id}".`);
+    if (current.kind !== 'artnet') throw new ApiError(409, 'not_an_artnet_fixture', 'Only Art-Net fixtures can be patched here.');
+    const artnet = validateArtNetFixtureConfig(request.body);
+    const existing = await store.list();
+    validateArtNetPatch(existing.map((light) => light.id === id ? { ...light, artnet } : light), dmxProfiles.list());
+    const light = await store.updateArtNetPatch(id, artnet);
+    if (!light) throw new ApiError(404, 'light_not_found', `No light exists with ID "${id}".`);
+    const outputWarning = await artnetOutput.apply(await store.list(), dmxProfiles.list(), settings.getPublicSettings().artnetInterface).then(() => {
+      lastArtNetOutputWarning = undefined;
+      return undefined;
+    }, (error: unknown) => logOptionalArtNetFailure(error, 'Art-Net patch saved but output could not be refreshed.'));
+    await recordHistory({ action: 'Art-Net patch', summary: `Patched ${light.name} to ${artnet.address}, universe ${artnet.universe}, address ${artnet.startAddress}`, fixtureIds: [id] });
+    return { light, ...(outputWarning ? { outputWarning } : {}) };
+  });
+
   app.post<{ Body: unknown }>('/api/v1/dmx/profiles', async (request, reply) => {
     requireControllerAccess(request);
     return reply.status(201).send({ profile: await dmxProfiles.create(request.body) });
@@ -2596,17 +3740,25 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const body = asRecord(request.body, 'The request body');
     const updated = validateDmxFixtureProfile({ ...body, id: profileId }, { allowId: true });
     const candidateProfiles = dmxProfiles.list().map((profile) => profile.id === profileId ? updated : profile);
-    validateDmxPatch(await store.list(), candidateProfiles);
+    const existing = await store.list();
+    validateDmxPatch(existing, candidateProfiles);
+    validateArtNetPatch(existing, candidateProfiles);
     const profile = await dmxProfiles.update(profileId, updated);
-    const outputWarning = await dmxOutput.apply(await store.list(), dmxProfiles.list()).then(() => undefined, (error: unknown) => error instanceof Error ? error.message : 'The DMX output could not be refreshed.');
+    const [dmxOutputWarning, artnetOutputWarning] = await Promise.all([
+      dmxOutput.apply(existing, dmxProfiles.list()).then(() => undefined, (error: unknown) => logOptionalDmxFailure(error, 'DMX profile saved but output could not be refreshed.')),
+      artnetOutput.apply(existing, dmxProfiles.list(), settings.getPublicSettings().artnetInterface).then(() => undefined, (error: unknown) => logOptionalArtNetFailure(error, 'Art-Net profile saved but output could not be refreshed.')),
+    ]);
+    const outputWarning = [dmxOutputWarning, artnetOutputWarning].filter(Boolean).join(' ');
     return { profile, ...(outputWarning ? { outputWarning } : {}) };
   });
 
   app.delete<{ Params: { profileId: string } }>('/api/v1/dmx/profiles/:profileId', async (request, reply) => {
     requireControllerAccess(request);
     const profileId = request.params.profileId;
-    if ((await store.list()).some((light) => light.kind === 'dmx' && light.dmx?.profileId === profileId)) {
-      throw new ApiError(409, 'dmx_profile_in_use', 'Repatch or delete DMX fixtures using this profile before deleting it.');
+    if ((await store.list()).some((light) =>
+      (light.kind === 'dmx' && light.dmx?.profileId === profileId) || (light.kind === 'artnet' && light.artnet?.profileId === profileId),
+    )) {
+      throw new ApiError(409, 'dmx_profile_in_use', 'Repatch or delete DMX and Art-Net fixtures using this profile before deleting it.');
     }
     await dmxProfiles.remove(profileId);
     return reply.status(204).send();
@@ -2657,6 +3809,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       await applyActiveScalableCue();
       return reply.status(201).send({ light: (await store.get(light.id)) ?? light });
     }
+    if (input.kind === 'artnet' && input.artnet) {
+      const existing = await store.list();
+      const candidate: LightResource = {
+        id: input.id ?? 'pending-artnet-fixture', name: input.name ?? input.id ?? 'Art-Net fixture',
+        ...(input.fixtureNumber === undefined ? {} : { fixtureNumber: input.fixtureNumber }),
+        kind: 'artnet', artnet: input.artnet,
+        state: { ...DEFAULT_LIGHT_STATE, patternStartedAt: Date.now() }, revision: 0, updatedAt: new Date().toISOString(),
+      };
+      validateArtNetPatch([...existing, candidate], dmxProfiles.list());
+      const light = await store.create(input);
+      await recordHistory({ action: 'Fixture create', summary: `Patched Art-Net ${light.name} to ${input.artnet.address}, universe ${input.artnet.universe}`, fixtureIds: [light.id] });
+      await applyActiveScalableCue();
+      const outputWarning = await artnetOutput.apply(await store.list(), dmxProfiles.list(), settings.getPublicSettings().artnetInterface).then(() => {
+        lastArtNetOutputWarning = undefined;
+        return undefined;
+      }, (error: unknown) => logOptionalArtNetFailure(error, 'Art-Net fixture saved but output could not be started.'));
+      return reply.status(201).send({ light: (await store.get(light.id)) ?? light, ...(outputWarning ? { outputWarning } : {}) });
+    }
     const light = await store.create(input);
     await recordHistory({ action: 'Fixture create', summary: 'Created ' + light.name, fixtureIds: [light.id] });
     await applyActiveScalableCue();
@@ -2682,6 +3852,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const light = (await updateLights([{ id, patch }]))[0];
     if (!light) throw new ApiError(404, 'light_not_found', `No light exists with ID "${id}".`);
     await recordHistory({ action: 'Programmer update', summary: 'Updated ' + light.name, fixtureIds: [id] });
+    await recordApiLightSnapshots(request, [light], 'API programmer');
     return light;
   });
 
@@ -2690,6 +3861,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const id = validateLightId(request.params.lightId);
     const input = validateDimmerAction(request.body);
     const result = await applyDimmerAction([id], input);
+    await recordApiLightSnapshots(request, result.lights, 'API dimmer');
     return { light: result.lights[0], count: result.count };
   });
 
@@ -2702,6 +3874,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       throw new ApiError(409, 'not_a_wled_fixture', 'This fixture is not connected to WLED.');
     }
     const inspected = await wled.inspect(light.wled);
+    const presets = await wled.listPresets(light.wled).catch(() => []);
     const refreshed = await store.update(id, {
       on: inspected.state.on,
       brightness: inspected.state.brightness,
@@ -2711,7 +3884,105 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       fadeMs: inspected.state.fadeMs,
       phaseOffset: inspected.state.phaseOffset,
     });
-    return { light: refreshed };
+    const activePreset = inspected.presetId === undefined ? undefined : presets.find((preset) => preset.id === inspected.presetId) ?? { id: inspected.presetId, name: `Preset ${inspected.presetId}` };
+    const withPreset = await store.updateWledPreset(id, activePreset);
+    return { light: withPreset ?? refreshed, presets, activePreset: activePreset ?? null };
+  });
+
+  app.patch<{ Params: { lightId: string }; Body: unknown }>('/api/v1/lights/:lightId/wled/config', async (request) => {
+    requireControllerAccess(request);
+    const id = validateLightId(request.params.lightId);
+    const light = await store.get(id);
+    if (!light) throw new ApiError(404, 'light_not_found', 'No light exists with ID "' + id + '".');
+    if (light.kind !== 'wled' || !light.wled) throw new ApiError(409, 'not_a_wled_fixture', 'This fixture is not connected to WLED.');
+    const body = asRecord(request.body, 'The WLED connection request');
+    rejectKeys(body, ['url', 'segment']);
+    const input = validateCreateLight({
+      kind: 'wled',
+      wled: { url: body.url, segment: body.segment === undefined ? light.wled.segment : body.segment },
+    });
+    if (!input.wled) throw new ApiError(400, 'invalid_request', 'Provide a WLED URL to update this fixture connection.');
+
+    // Save the connection even when this network cannot reach the fixture yet.
+    // This lets the operator correct a stale address or store a fixture while
+    // offline, then retry the connection after network access is restored.
+    let inspected: Awaited<ReturnType<typeof wled.inspect>> | undefined;
+    let outputWarning: string | undefined;
+    try {
+      inspected = await wled.inspect(input.wled);
+    } catch (error) {
+      outputWarning = error instanceof Error ? error.message : 'WebGlow could not verify the new WLED connection.';
+    }
+    const effectMap = inspected?.effectMap ?? light.wled.effectMap;
+    const updated = await store.updateWledConfig(id, { ...input.wled, ...(effectMap ? { effectMap } : {}) });
+    if (!updated) throw new ApiError(404, 'light_not_found', 'No WLED fixture exists with ID "' + id + '".');
+
+    if (inspected) {
+      try {
+        await queueWledOutputCommand(updated, async () => {
+          const current = await store.get(id);
+          if (!current?.wled) throw new ApiError(404, 'not_a_wled_fixture', 'The WLED fixture connection was removed.');
+          await wled.clearPreset(current);
+          await wled.apply(current, Date.now());
+        });
+      } catch (error) {
+        outputWarning = error instanceof Error ? error.message : 'The current look could not be sent to the new WLED connection.';
+      }
+    }
+
+    const current = await store.get(id);
+    if (!current) throw new ApiError(404, 'light_not_found', 'No WLED fixture exists with ID "' + id + '".');
+    await recordHistory({ action: 'WLED connection update', summary: 'Updated the WLED URL for ' + current.name, fixtureIds: [id] });
+    return { light: current, ...(outputWarning ? { outputWarning } : {}) };
+  });
+
+  app.get<{ Params: { lightId: string } }>('/api/v1/lights/:lightId/wled/presets', async (request) => {
+    requireControllerAccess(request);
+    const id = validateLightId(request.params.lightId);
+    const light = await store.get(id);
+    if (!light) throw new ApiError(404, 'light_not_found', 'No light exists with ID "' + id + '".');
+    if (light.kind !== 'wled' || !light.wled) throw new ApiError(409, 'not_a_wled_fixture', 'This fixture is not connected to WLED.');
+    const [presets, inspected] = await Promise.all([wled.listPresets(light.wled), wled.inspect(light.wled)]);
+    const activePreset = inspected.presetId === undefined ? undefined : presets.find((preset) => preset.id === inspected.presetId) ?? { id: inspected.presetId, name: `Preset ${inspected.presetId}` };
+    await store.updateWledPreset(id, activePreset);
+    return { presets, activePreset: activePreset ?? null };
+  });
+
+  app.post<{ Params: { lightId: string }; Body: unknown }>('/api/v1/lights/:lightId/wled/preset', async (request) => {
+    requireControllerAccess(request);
+    const id = validateLightId(request.params.lightId);
+    const light = await store.get(id);
+    if (!light) throw new ApiError(404, 'light_not_found', 'No light exists with ID "' + id + '".');
+    if (light.kind !== 'wled' || !light.wled) throw new ApiError(409, 'not_a_wled_fixture', 'This fixture is not connected to WLED.');
+    const body = asRecord(request.body, 'The WLED preset request');
+    rejectKeys(body, ['presetId']);
+    if (body.presetId === null) {
+      await queueWledOutputCommand(light, () => wled.clearPreset(light));
+      await store.update(id, { pattern: 'solid' });
+      const updated = await store.updateWledPreset(id, undefined);
+      return { light: updated ?? await store.get(id), activePreset: null };
+    }
+    const presetId = body.presetId;
+    if (!Number.isInteger(presetId) || (presetId as number) < 1 || (presetId as number) > 250) {
+      throw new ApiError(400, 'invalid_wled_preset', 'presetId must be a saved WLED preset number from 1 to 250, or null to turn the preset off.');
+    }
+    const presets = await wled.listPresets(light.wled);
+    const preset = presets.find((candidate) => candidate.id === presetId);
+    if (!preset) throw new ApiError(404, 'wled_preset_not_found', 'That saved preset number was not found on the WLED fixture.', { presetId });
+    await queueWledOutputCommand(light, () => wled.triggerPreset(light.wled!, preset.id));
+    const inspected = await wled.inspect(light.wled);
+    await store.update(id, {
+      on: inspected.state.on,
+      brightness: inspected.state.brightness,
+      color: inspected.state.color,
+      pattern: inspected.state.pattern,
+      speed: inspected.state.speed,
+      fadeMs: inspected.state.fadeMs,
+      phaseOffset: inspected.state.phaseOffset,
+    });
+    const activePreset = inspected.presetId === undefined ? preset : presets.find((candidate) => candidate.id === inspected.presetId) ?? preset;
+    const updated = await store.updateWledPreset(id, activePreset);
+    return { light: updated ?? await store.get(id), activePreset };
   });
 
   app.post<{ Body: unknown }>('/api/v1/lights/batch', async (request) => {
@@ -2735,6 +4006,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         : input.state,
     })));
     await recordHistory({ action: 'Batch programmer', summary: 'Updated ' + lights.length + ' fixture' + (lights.length === 1 ? '' : 's'), fixtureIds: orderedTargetIds, detail: Object.keys(input.state).filter((key) => key !== 'expectedRevision').join(', ') });
+    await recordApiLightSnapshots(request, lights, 'API batch');
     return { lights, count: lights.length };
   });
 
@@ -2744,12 +4016,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     rejectKeys(body, ['ids', 'action', 'percent', 'fadeMs']);
     const input = validateDimmerAction({ action: body.action, percent: body.percent, fadeMs: body.fadeMs });
     const ids = body.ids === undefined ? 'all' : validateBatchLightPatch({ ids: body.ids, state: { on: true } }).ids;
-    return applyDimmerAction(ids, input);
+    const result = await applyDimmerAction(ids, input);
+    await recordApiLightSnapshots(request, result.lights, 'API dimmer');
+    return result;
   });
 
   app.get('/api/v1/fixture-groups', async (request) => {
     requireControllerAccess(request);
-    return { groups: settings.listFixtureGroups() };
+    const configuredFixtureIds = new Set((await store.list()).filter((light) => !light.guest).map((light) => light.id));
+    const groups = settings.listFixtureGroups().map((group) => ({ ...group, fixtureIds: group.fixtureIds.filter((id) => configuredFixtureIds.has(id)) }));
+    return { groups };
   });
 
   app.post<{ Body: unknown }>('/api/v1/fixture-groups', async (request, reply) => {
@@ -2762,8 +4038,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     const fixtureIds = body.fixtureIds.map((id) => validateLightId(id as string));
     if (new Set(fixtureIds).size !== fixtureIds.length) throw new ApiError(400, 'invalid_request', 'fixtureIds must not contain duplicates.', { field: 'fixtureIds' });
-    const knownIds = new Set((await store.list()).map((light) => light.id));
+    const allLights = await store.list();
+    const knownIds = new Set(allLights.filter((light) => !light.guest).map((light) => light.id));
     const missing = fixtureIds.filter((id) => !knownIds.has(id));
+    const guestIds = new Set(allLights.filter((light) => light.guest).map((light) => light.id));
+    if (missing.length && missing.some((id) => guestIds.has(id))) throw new ApiError(400, 'guest_fixture_in_group', 'Phone-screen fixtures cannot be saved in a configured fixture group.');
     if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more group fixtures do not exist.', { ids: missing });
     const group = await settings.createFixtureGroup(name, fixtureIds);
     await recordHistory({ action: 'Fixture group create', summary: 'Created fixture group ' + group.name, fixtureIds });
@@ -2785,8 +4064,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       input.fixtureIds = body.fixtureIds.map((id) => validateLightId(id as string));
       if (new Set(input.fixtureIds).size !== input.fixtureIds.length) throw new ApiError(400, 'invalid_request', 'fixtureIds must not contain duplicates.', { field: 'fixtureIds' });
-      const knownIds = new Set((await store.list()).map((light) => light.id));
+      const allLights = await store.list();
+      const knownIds = new Set(allLights.filter((light) => !light.guest).map((light) => light.id));
       const missing = input.fixtureIds.filter((id) => !knownIds.has(id));
+      const guestIds = new Set(allLights.filter((light) => light.guest).map((light) => light.id));
+      if (missing.length && missing.some((id) => guestIds.has(id))) throw new ApiError(400, 'guest_fixture_in_group', 'Phone-screen fixtures cannot be saved in a configured fixture group.');
       if (missing.length) throw new ApiError(404, 'light_not_found', 'One or more group fixtures do not exist.', { ids: missing });
     }
     const group = await settings.updateFixtureGroup(groupId, input);
@@ -2809,7 +4091,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const groupId = request.params.groupId;
     if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
-    const group = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    const savedGroup = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    const configuredFixtureIds = new Set((await store.list()).filter((light) => !light.guest).map((light) => light.id));
+    const group = savedGroup ? { ...savedGroup, fixtureIds: savedGroup.fixtureIds.filter((id) => configuredFixtureIds.has(id)) } : undefined;
     if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
     if (!group.fixtureIds.length) throw new ApiError(409, 'fixture_group_empty', 'This fixture group has no remaining fixtures.');
     const body = asRecord(request.body, 'The request body');
@@ -2827,6 +4111,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       patch: effectPattern ? { ...input.state, phaseOffset: index / denominator } : input.state,
     })));
     await recordHistory({ action: 'Fixture group GO', summary: 'Ran fixture group ' + group.name, fixtureIds: orderedTargetIds });
+    await recordApiLightSnapshots(request, lights, 'API fixture group · ' + group.name);
     return { group, lights, count: lights.length };
   });
 
@@ -2834,10 +4119,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const groupId = request.params.groupId;
     if (!/^group-[a-f0-9]{8}$/i.test(groupId)) throw new ApiError(400, 'invalid_fixture_group_id', 'The fixture group ID is invalid.');
-    const group = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    const savedGroup = settings.listFixtureGroups().find((candidate) => candidate.id === groupId);
+    const configuredFixtureIds = new Set((await store.list()).filter((light) => !light.guest).map((light) => light.id));
+    const group = savedGroup ? { ...savedGroup, fixtureIds: savedGroup.fixtureIds.filter((id) => configuredFixtureIds.has(id)) } : undefined;
     if (!group) throw new ApiError(404, 'fixture_group_not_found', 'The fixture group was not found.');
     if (!group.fixtureIds.length) throw new ApiError(409, 'fixture_group_empty', 'This fixture group has no remaining fixtures.');
-    return { group, ...await applyDimmerAction(group.fixtureIds, validateDimmerAction(request.body)) };
+    const result = await applyDimmerAction(group.fixtureIds, validateDimmerAction(request.body));
+    await recordApiLightSnapshots(request, result.lights, 'API fixture group dimmer · ' + group.name);
+    return { group, ...result };
   });
 
   app.post<{ Body: unknown }>('/api/v1/lights/chase', async (request) => {
@@ -2865,12 +4154,106 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       })),
     );
     await recordHistory({ action: 'Chase', summary: 'Programmed ' + (input.direction ?? 'forward') + ' chase across ' + lights.length + ' fixtures', fixtureIds: orderedTargetIds });
+    await recordApiLightSnapshots(request, lights, 'API chase');
     return { lights, count: lights.length };
   });
 
   app.get('/api/v1/scenes', async (request) => {
     requireControllerAccess(request);
     return { scenes: await scenes.list(), stacks: await scenes.listStacks() };
+  });
+
+  app.get('/api/v1/playback/state', async (request) => {
+    requireControllerAccess(request);
+    return {
+      activeCueByStack: Object.fromEntries(activeCueByStack),
+      releasedCueByStack: Object.fromEntries(releasedCueByStack),
+      lastActiveCueStackId,
+    };
+  });
+
+  app.get('/api/v1/playback/faders', async (request) => {
+    requireControllerAccess(request);
+    return { faders: settings.getPublicSettings().playbackFaders, stacks: await scenes.listStacks(), hits: timecode.get().hits ?? [] };
+  });
+
+  app.put<{ Body: unknown }>('/api/v1/playback/faders', async (request) => {
+    requireControllerAccess(request);
+    const body = asRecord(request.body, 'The playback fader assignments');
+    rejectKeys(body, ['faders']);
+    if (!Array.isArray(body.faders) || body.faders.length > 16) throw new ApiError(400, 'invalid_playback_faders', 'faders must be an array containing no more than 16 assignments.');
+    const knownStacks = new Set((await scenes.listStacks()).map((stack) => stack.id));
+    const knownHits = new Map((timecode.get().hits ?? []).map((hit) => [hit.id, hit]));
+    const faders: PlaybackFaderResource[] = body.faders.map((value, index) => {
+      const input = asRecord(value, `faders[${index}]`);
+      rejectKeys(input, ['id', 'slot', 'name', 'targetType', 'targetId']);
+      if (typeof input.id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(input.id)) throw new ApiError(400, 'invalid_playback_fader', `faders[${index}].id is invalid.`);
+      if (!Number.isInteger(input.slot) || (input.slot as number) < 1 || (input.slot as number) > 16) throw new ApiError(400, 'invalid_playback_fader', `faders[${index}].slot must be from 1 to 16.`);
+      if (input.targetType !== 'stack' && input.targetType !== 'hit') throw new ApiError(400, 'invalid_playback_fader', `faders[${index}].targetType must be "stack" or "hit".`);
+      if (typeof input.targetId !== 'string') throw new ApiError(400, 'invalid_playback_fader', `faders[${index}].targetId is required.`);
+      if (input.targetType === 'stack') {
+        const targetId = validateCueStackId(input.targetId);
+        if (!knownStacks.has(targetId)) throw new ApiError(404, 'cue_stack_not_found', `faders[${index}] targets a cue stack that does not exist.`);
+        return { id: input.id, slot: input.slot as number, name: validateName(input.name), targetType: 'stack', targetId };
+      }
+      const hit = knownHits.get(input.targetId);
+      if (!hit) throw new ApiError(404, 'hit_not_found', `faders[${index}] targets a HIT that does not exist.`);
+      return { id: input.id, slot: input.slot as number, name: validateName(input.name), targetType: 'hit', targetId: hit.id };
+    });
+    if (new Set(faders.map((fader) => fader.id)).size !== faders.length || new Set(faders.map((fader) => fader.slot)).size !== faders.length) {
+      throw new ApiError(400, 'duplicate_playback_fader', 'Fader IDs and slots must be unique.');
+    }
+    return { faders: await settings.updatePlaybackFaders(faders) };
+  });
+
+  app.post<{ Params: { faderId: string }; Body: unknown }>('/api/v1/playback/faders/:faderId/control', async (request) => {
+    requireControllerAccess(request);
+    const fader = settings.getPublicSettings().playbackFaders.find((candidate) => candidate.id === request.params.faderId);
+    if (!fader) throw new ApiError(404, 'playback_fader_not_found', 'The playback fader assignment was not found.');
+    const body = asRecord(request.body, 'The playback fader action');
+    rejectKeys(body, ['action', 'master', 'fadeMs']);
+    if (typeof body.action !== 'string') throw new ApiError(400, 'invalid_fader_action', 'action is required.');
+    const action = body.action;
+    let fadeMs: number | undefined;
+    if (body.fadeMs !== undefined) fadeMs = validateCueFadeOverride({ fadeMs: body.fadeMs }).fadeMs;
+    let master: number | undefined;
+    if (body.master !== undefined) {
+      if (typeof body.master !== 'number' || !Number.isFinite(body.master) || body.master < 0 || body.master > 100) throw new ApiError(400, 'invalid_master', 'master must be a percentage from 0 to 100.');
+      master = body.master;
+    }
+    const result = await controlPlaybackFader(fader, action, { fadeMs, master });
+    if ((action === 'intensity' || action === 'release') && Array.isArray(result.lights)) {
+      await recordApiLightSnapshots(request, result.lights as LightResource[], 'API playback fader · ' + fader.name);
+    }
+    if (fader.targetType === 'hit' && (action === 'trigger' || action === 'go')) {
+      await recordExternalApiEvents(request, [{ type: 'hit', hitId: fader.targetId, label: 'Fader · HIT ' + fader.name }]);
+    } else if (action === 'go' || action === 'back') {
+      const scene = result.scene as SceneResource | undefined;
+      if (scene) await recordExternalApiEvents(request, [{ type: 'cue', cueId: scene.id, label: 'Fader · ' + (action === 'go' ? 'GO' : 'BACK') + ' · ' + scene.name }]);
+    }
+    return result;
+  });
+
+  app.get<{ Params: { faderId: string } }>('/api/v1/playback/faders/:faderId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    if (!settings.getPublicSettings().playbackFaders.some((fader) => fader.id === request.params.faderId)) throw new ApiError(404, 'playback_fader_not_found', 'The playback fader assignment was not found.');
+    const token = settings.getPlaybackFaderTriggerToken(request.params.faderId);
+    return reply.header('Cache-Control', 'no-store').send({ configured: Boolean(token), token: token ?? '' });
+  });
+
+  app.post<{ Params: { faderId: string } }>('/api/v1/playback/faders/:faderId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    if (!settings.getPublicSettings().playbackFaders.some((fader) => fader.id === request.params.faderId)) throw new ApiError(404, 'playback_fader_not_found', 'The playback fader assignment was not found.');
+    const token = randomBytes(32).toString('hex');
+    await settings.setPlaybackFaderTriggerToken(request.params.faderId, token);
+    return reply.header('Cache-Control', 'no-store').send({ configured: true, token });
+  });
+
+  app.delete<{ Params: { faderId: string } }>('/api/v1/playback/faders/:faderId/trigger-token', async (request, reply) => {
+    requirePortalSession(request);
+    if (!settings.getPublicSettings().playbackFaders.some((fader) => fader.id === request.params.faderId)) throw new ApiError(404, 'playback_fader_not_found', 'The playback fader assignment was not found.');
+    await settings.setPlaybackFaderTriggerToken(request.params.faderId, undefined);
+    return reply.status(204).header('Cache-Control', 'no-store').send();
   });
 
   app.post<{ Body: unknown }>('/api/v1/cue-stacks', async (request, reply) => {
@@ -2898,18 +4281,62 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.patch<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId', async (request) => {
     requireControllerAccess(request);
     const body = asRecord(request.body, 'The request body');
-    rejectKeys(body, ['name']);
-    const stack = await scenes.renameStack(validateCueStackId(request.params.stackId), validateName(body.name));
+    rejectKeys(body, ['name', 'mixMode', 'master']);
+    if (!Object.keys(body).length) throw new ApiError(400, 'invalid_request', 'Provide a name, mixMode, or master to update.');
+    const stackId = validateCueStackId(request.params.stackId);
+    let stack = (await scenes.listStacks()).find((candidate) => candidate.id === stackId);
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
-    await recordHistory({ action: 'Cue stack rename', summary: 'Renamed cue stack to ' + stack.name, fixtureIds: [] });
+    const nextName = body.name === undefined ? undefined : validateName(body.name);
+    const config: { mixMode?: 'ltp' | 'htp'; master?: number } = {};
+    if (body.mixMode !== undefined) {
+      if (body.mixMode !== 'ltp' && body.mixMode !== 'htp') throw new ApiError(400, 'invalid_mix_mode', 'mixMode must be "ltp" or "htp".');
+      config.mixMode = body.mixMode;
+    }
+    if (body.master !== undefined) {
+      if (typeof body.master !== 'number' || !Number.isFinite(body.master) || body.master < 0 || body.master > 100) throw new ApiError(400, 'invalid_master', 'master must be a percentage from 0 to 100.');
+      config.master = body.master;
+    }
+    if (nextName !== undefined) {
+      const renamed = await scenes.renameStack(stackId, nextName);
+      if (!renamed) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+      stack = renamed;
+    }
+    if (Object.keys(config).length) {
+      const updated = await scenes.updateStack(stackId, config);
+      if (!updated) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+      stack = updated;
+      const targetIds = [...(stackOutputLayers.get(stackId)?.keys() ?? [])];
+      if (targetIds.length) {
+        const lights = await recomposeStackOutput(targetIds);
+        if (body.master !== undefined) await recordApiLightSnapshots(request, lights, 'API cue stack master · ' + stack.name);
+      }
+    }
+    await recordHistory({ action: body.name === undefined ? 'Cue stack playback settings' : 'Cue stack rename', summary: body.name === undefined ? 'Updated playback settings for ' + stack.name : 'Renamed cue stack to ' + stack.name, fixtureIds: [] });
     return { stack };
   });
 
   app.delete<{ Params: { stackId: string } }>('/api/v1/cue-stacks/:stackId', async (request, reply) => {
     requireControllerAccess(request);
-    const stack = await scenes.removeStack(validateCueStackId(request.params.stackId));
+    const stackId = validateCueStackId(request.params.stackId);
+    const activeCueId = activeCueByStack.get(stackId);
+    const releasedCueId = releasedCueByStack.get(stackId);
+    const followTimer = followCueTimers.get(stackId);
+    if (followTimer) clearTimeout(followTimer);
+    followCueTimers.delete(stackId);
+    followCueDueAt.delete(stackId);
+    pausedCueFollows.delete(stackId);
+    cueApplyGeneration.set(stackId, (cueApplyGeneration.get(stackId) ?? 0) + 1);
+    await releaseStackOutput(stackId);
+    const stack = await scenes.removeStack(stackId);
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
+    await settings.updatePlaybackFaders(settings.getPublicSettings().playbackFaders.filter((fader) => fader.targetType !== 'stack' || fader.targetId !== stackId));
     activeCueByStack.delete(stack.id);
+    releasedCueByStack.delete(stack.id);
+    const activeScene = activeCueId ? await scenes.get(activeCueId) : undefined;
+    const releasedScene = releasedCueId ? await scenes.get(releasedCueId) : undefined;
+    if (activeScene) activeCueByStack.set(activeScene.stackId, activeScene.id);
+    if (releasedScene) releasedCueByStack.set(releasedScene.stackId, releasedScene.id);
+    if (lastActiveCueStackId === stack.id) lastActiveCueStackId = activeScene?.stackId ?? (await scenes.listStacks())[0]?.id ?? null;
     await timecode.removeStack(stack.id);
     await scenes.pruneStackTimelineEvents((event) => event.type !== 'stack' || event.stackId !== stack.id, stack.id);
     await recordHistory({ action: 'Cue stack delete', summary: 'Deleted cue stack ' + stack.name, fixtureIds: [] });
@@ -2929,14 +4356,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { stack };
   });
 
-  app.post<{ Params: { stackId: string } }>('/api/v1/cue-stacks/:stackId/go', async (request) => {
+  app.post<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId/go', async (request) => {
     requireControllerAccess(request);
-    return stepCueStack(request.params.stackId, 1);
+    const action = request.body === undefined ? {} : validateCueFadeOverride(request.body);
+    const result = await stepCueStack(request.params.stackId, 1, action.fadeMs);
+    await recordExternalApiEvents(request, [{ type: 'cue', cueId: result.scene.id, label: 'GO · Cue ' + result.scene.id }]);
+    return result;
   });
 
-  app.post<{ Params: { stackId: string } }>('/api/v1/cue-stacks/:stackId/back', async (request) => {
+  app.post<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId/back', async (request) => {
     requireControllerAccess(request);
-    return stepCueStack(request.params.stackId, -1);
+    const action = request.body === undefined ? {} : validateCueFadeOverride(request.body);
+    const result = await stepCueStack(request.params.stackId, -1, action.fadeMs);
+    await recordExternalApiEvents(request, [{ type: 'cue', cueId: result.scene.id, label: 'BACK · Cue ' + result.scene.id }]);
+    return result;
   });
 
   app.put<{ Params: { stackId: string }; Body: unknown }>('/api/v1/cue-stacks/:stackId/timeline', async (request) => {
@@ -3061,12 +4494,93 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { scene };
   });
 
+  app.post<{ Body: unknown }>('/api/v1/', async (request) => {
+    const body = asRecord(request.body, 'The FreeShow trigger');
+    rejectKeys(body, ['triggerToken', 'fadeMs', 'positionMs', 'action', 'master']);
+    const triggerToken = validateManagedToken(body.triggerToken, 'triggerToken');
+    const program = timecode.get();
+    const [cues, hits, faders] = await Promise.all([scenes.list(), Promise.resolve(program.hits ?? []), Promise.resolve(settings.getPublicSettings().playbackFaders)]);
+    const matchingCues: SceneResource[] = [];
+    const matchingHits: HitResource[] = [];
+    const matchingSequences: TimecodeSequence[] = [];
+    const matchingFaders: PlaybackFaderResource[] = [];
+    for (const candidate of cues) {
+      const expectedToken = settings.getCueTriggerToken(candidate.id);
+      if (expectedToken && hasValidToken(triggerToken, expectedToken)) matchingCues.push(candidate);
+    }
+    for (const candidate of hits) {
+      const expectedToken = settings.getHitTriggerToken(candidate.id);
+      if (expectedToken && hasValidToken(triggerToken, expectedToken)) matchingHits.push(candidate);
+    }
+    for (const candidate of program.sequences) {
+      const expectedToken = settings.getSequenceTriggerToken(candidate.id);
+      if (expectedToken && hasValidToken(triggerToken, expectedToken)) matchingSequences.push(candidate);
+    }
+    for (const candidate of faders) {
+      const expectedToken = settings.getPlaybackFaderTriggerToken(candidate.id);
+      if (expectedToken && hasValidToken(triggerToken, expectedToken)) matchingFaders.push(candidate);
+    }
+    const matches = matchingCues.length + matchingHits.length + matchingSequences.length + matchingFaders.length;
+    if (!matches) throw new ApiError(401, 'unauthorized', 'A valid cue, HIT, song timeline, or playback-fader triggerToken is required.');
+    if (matches > 1) throw new ApiError(409, 'trigger_token_ambiguous', 'This FreeShow trigger key matches more than one item. Generate a new key for one item.');
+    if (matchingSequences.length) {
+      if (body.fadeMs !== undefined || body.master !== undefined) throw new ApiError(400, 'invalid_request', 'Song timeline triggers accept positionMs and action, not fadeMs or master.');
+      const sequence = matchingSequences[0];
+      const action = body.action === undefined ? 'go' : body.action;
+      if (action !== 'go' && action !== 'pause' && action !== 'resume' && action !== 'stop') throw new ApiError(400, 'invalid_timecode_action', 'action must be go, pause, resume, or stop.');
+      const positionMs = body.positionMs === undefined ? 0 : Number(body.positionMs);
+      if (!Number.isFinite(positionMs) || positionMs < 0 || positionMs > 86_400_000) throw new ApiError(400, 'invalid_timecode_position', 'positionMs must be between 0 and 86,400,000.');
+      return { sequence: { id: sequence.id, name: sequence.name }, playback: controlSequencePlayback(sequence, action, positionMs) };
+    }
+    if (matchingFaders.length) {
+      if (body.positionMs !== undefined) throw new ApiError(400, 'invalid_request', 'positionMs is supported for song timeline trigger keys only.');
+      const fader = matchingFaders[0];
+      if (body.action !== undefined && typeof body.action !== 'string') throw new ApiError(400, 'invalid_fader_action', 'action must be a string.');
+      const action = body.action === undefined ? fader.targetType === 'stack' ? 'go' : 'trigger' : body.action as string;
+      const fadeMs = body.fadeMs === undefined ? undefined : validateCueFadeOverride({ fadeMs: body.fadeMs }).fadeMs;
+      const master = body.master === undefined ? undefined : Number(body.master);
+      if (master !== undefined && (!Number.isFinite(master) || master < 0 || master > 100)) throw new ApiError(400, 'invalid_master', 'master must be a percentage from 0 to 100.');
+      const result = await controlPlaybackFader(fader, action, { fadeMs, master });
+      if ((action === 'intensity' || action === 'release') && Array.isArray(result.lights)) {
+        const snapshots = (result.lights as LightResource[]).map((light) => ({
+          type: 'snapshot' as const,
+          ids: [light.id] as string[],
+          state: statePatchFromLight(light),
+          label: 'FreeShow · Fader ' + fader.name + ' · ' + action,
+        }));
+        await recordExternalApiEvents(request, snapshots, true);
+      }
+      if (fader.targetType === 'hit' && (action === 'trigger' || action === 'go')) {
+        await recordExternalApiEvents(request, [{ type: 'hit', hitId: fader.targetId, label: 'FreeShow · Fader HIT ' + fader.name }], true);
+      } else if (action === 'go' || action === 'back') {
+        const scene = result.scene as SceneResource | undefined;
+        if (scene) await recordExternalApiEvents(request, [{ type: 'cue', cueId: scene.id, label: 'FreeShow · Fader ' + action.toUpperCase() + ' · ' + scene.name }], true);
+      }
+      return result;
+    }
+    if (matchingHits.length) {
+      if (body.fadeMs !== undefined || body.positionMs !== undefined || body.action !== undefined || body.master !== undefined) throw new ApiError(400, 'invalid_request', 'HIT trigger keys use their saved timing; they do not accept fadeMs, positionMs, action, or master.');
+      const hit = matchingHits[0];
+      const result = await triggerHit(hit);
+      await recordHistory({ action: 'Hit trigger', summary: 'Triggered hit ' + hit.name + ' from FreeShow', fixtureIds: hit.ids === 'all' || hit.ids === 'fixtures' || hit.ids === 'guests' ? [] : hit.ids });
+      await recordExternalApiEvents(request, [{ type: 'hit', hitId: hit.id, durationMs: hit.durationMs, label: 'FreeShow · HIT ' + hit.name }], true);
+      return { hit, ...result };
+    }
+    const scene = matchingCues[0];
+    if (body.positionMs !== undefined || body.action !== undefined || body.master !== undefined) throw new ApiError(400, 'invalid_request', 'Cue trigger keys accept fadeMs only.');
+    const action = validateCueFadeOverride({ fadeMs: body.fadeMs });
+    const lights = await executeCue(scene, 'manual', action.fadeMs);
+    await recordExternalApiEvents(request, [{ type: 'cue', cueId: scene.id, label: 'FreeShow · Cue ' + scene.name }], true);
+    return { scene, lights, count: lights.length };
+  });
+
   app.post<{ Params: { sceneId: string }; Body: unknown }>('/api/v1/scenes/:sceneId/go', async (request) => {
     const id = validateSceneId(request.params.sceneId);
+    const body = request.body === undefined ? {} : asRecord(request.body, 'The cue GO request');
+    rejectKeys(body, ['triggerToken', 'fadeMs']);
+    const action = validateCueFadeOverride({ fadeMs: body.fadeMs });
     const controllerAuthorized = hasControllerAccess(request);
     if (!controllerAuthorized && (settings.hasPortalAccount() || configuredApiToken())) {
-      const body = request.body === undefined ? {} : asRecord(request.body, 'The cue trigger request');
-      rejectKeys(body, ['triggerToken']);
       const triggerToken = body.triggerToken === undefined ? undefined : validateManagedToken(body.triggerToken, 'triggerToken');
       const expectedToken = settings.getCueTriggerToken(id);
       if (!expectedToken || !triggerToken || !hasValidToken(triggerToken, expectedToken)) {
@@ -3077,18 +4591,46 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (!scene) {
       throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
     }
-    const lights = await executeCue(scene);
+    const lights = await executeCue(scene, 'manual', action.fadeMs);
+    await recordExternalApiEvents(request, [{ type: 'cue', cueId: scene.id, label: 'Cue · ' + scene.name }]);
     return { scene, lights, count: lights.length };
   });
 
-  app.post<{ Params: { sceneId: string } }>('/api/v1/scenes/:sceneId/release', async (request) => {
+  app.post<{ Params: { sceneId: string }; Body: unknown }>('/api/v1/scenes/:sceneId/release', async (request) => {
     requireControllerAccess(request);
+    const action = request.body === undefined ? {} : validateCueFadeOverride(request.body);
     const scene = await scenes.get(validateSceneId(request.params.sceneId));
     if (!scene) throw new ApiError(404, 'cue_not_found', 'The requested cue does not exist.');
-    const allLights = await store.list();
-    const targets = scene.ids === 'all' ? allLights : scene.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights.filter((light) => scene.ids.includes(light.id));
-    const lights = await updateLights(targets.map((light) => ({ id: light.id, patch: { on: false, fadeMs: scene.fadeOutMs ?? scene.state.fadeMs ?? 0 } })));
+    if (activeCueByStack.get(scene.stackId) === scene.id) {
+      const followTimer = followCueTimers.get(scene.stackId);
+      if (followTimer) clearTimeout(followTimer);
+      followCueTimers.delete(scene.stackId);
+      followCueDueAt.delete(scene.stackId);
+      pausedCueFollows.delete(scene.stackId);
+      releasedCueByStack.set(scene.stackId, scene.id);
+    }
+    // A release is a new live-output decision. Prevent delayed attribute steps
+    // from the cue being killed (or any superseded cue) from firing afterward.
+    cueApplyGeneration.set(scene.stackId, (cueApplyGeneration.get(scene.stackId) ?? 0) + 1);
+    if (activeScalableCueId === scene.id) {
+      activeScalableCueId = null;
+      await scenes.setActiveScalableCue(undefined);
+    }
+    const fadeMs = action.fadeMs ?? scene.fadeOutMs ?? scene.state.fadeMs ?? 0;
+    const hasStackLayer = stackOutputLayers.has(scene.stackId) && activeCueByStack.get(scene.stackId) === scene.id;
+    let lights: LightResource[];
+    let targets: LightResource[];
+    if (hasStackLayer) {
+      const targetIds = [...(stackOutputLayers.get(scene.stackId)?.keys() ?? [])];
+      lights = await releaseStackOutput(scene.stackId, fadeMs);
+      targets = (await store.list()).filter((light) => targetIds.includes(light.id));
+    } else {
+      const allLights = await store.list();
+      targets = scene.ids === 'all' ? allLights : scene.ids === 'guests' ? allLights.filter((light) => light.guest) : allLights.filter((light) => scene.ids.includes(light.id));
+      lights = await updateLights(targets.map((light) => ({ id: light.id, patch: { on: false, fadeMs } })));
+    }
     await recordHistory({ action: 'Cue release', summary: 'Released Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targets.map((light) => light.id) });
+    await recordApiLightSnapshots(request, lights, 'API cue release · ' + scene.name);
     return { scene, lights, count: lights.length };
   });
 
@@ -3100,7 +4642,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       throw new ApiError(404, 'cue_not_found', 'No cue exists with number "' + id + '".');
     }
     if (activeScalableCueId === scene.id) activeScalableCueId = null;
-    if (activeCueByStack.get(scene.stackId) === scene.id) activeCueByStack.delete(scene.stackId);
+    if (activeCueByStack.get(scene.stackId) === scene.id) {
+      activeCueByStack.delete(scene.stackId);
+      releasedCueByStack.delete(scene.stackId);
+      if (lastActiveCueStackId === scene.stackId) lastActiveCueStackId = null;
+    }
     await settings.setCueTriggerToken(id, undefined);
     await timecode.removeCue(scene.id);
     await recordHistory({ action: 'Cue delete', summary: 'Deleted Cue ' + scene.id, fixtureIds: typeof scene.ids === 'string' ? [] : scene.ids });
@@ -3113,6 +4659,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const light = await store.remove(id);
     if (!light) throw new ApiError(404, 'light_not_found', `No light exists with ID "${id}".`);
     if (light.kind === 'dmx') await dmxOutput.apply(await store.list(), dmxProfiles.list()).catch(() => undefined);
+    if (light.kind === 'artnet') await artnetOutput.apply(await store.list(), dmxProfiles.list(), settings.getPublicSettings().artnetInterface).catch(() => undefined);
     await scenes.removeFixture(id);
     await settings.removeFixtureFromGroups(id);
     await applyActiveScalableCue();

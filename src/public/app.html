@@ -15,13 +15,14 @@
   </head>
   <body class="console-body">
     <header class="console-header">
-      <a class="console-brand" href="/" data-route aria-label="WebGlow Console home"><span class="console-mark">W</span><span>WebGlow <b>Console</b></span></a>
+      <a class="console-brand" href="/admin" data-route aria-label="WebGlow Console home"><span class="console-mark">W</span><span>WebGlow <b>Console</b></span></a>
       <nav class="console-nav" aria-label="Portal navigation">
-        <a href="/" data-route data-view-link="console">Program</a>
-        <a href="/playback" data-route data-view-link="playback">Playback</a>
-        <a href="/setup" data-route data-view-link="setup">Setup</a>
-        <a href="/monitor" data-route data-view-link="monitor">Monitor</a>
-        <a href="/settings" data-route data-view-link="settings">Settings</a>
+        <a href="/admin" data-route data-view-link="console">Program</a>
+        <a href="/admin/playback" data-route data-view-link="playback">Playback</a>
+        <a href="/admin/deck" data-route data-view-link="deck">Fader Deck</a>
+        <a href="/admin/setup" data-route data-view-link="setup">Setup</a>
+        <a href="/admin/monitor" data-route data-view-link="monitor">Monitor</a>
+        <a href="/admin/settings" data-route data-view-link="settings">Settings</a>
       </nav>
       <div class="console-header-right">
         <span id="portal-status" class="console-status" role="status">Connecting…</span>
@@ -40,8 +41,8 @@
             <button id="history-redo" class="console-button subtle-button" type="button" title="Redo output change" disabled>Redo</button>
             <button id="editor-history-undo" class="console-button subtle-button" type="button" title="Undo cue, stack, show, or timeline edit" disabled>Undo edit</button>
             <button id="editor-history-redo" class="console-button subtle-button" type="button" title="Redo cue, stack, show, or timeline edit" disabled>Redo edit</button>
-            <button id="clear-programmer" class="console-button subtle-button" type="button">Clear</button>
             <button id="all-fixtures" class="console-button subtle-button" type="button">All fixtures</button>
+            <details class="fixture-selection-macros"><summary class="console-button subtle-button">Fixture macros</summary><div id="fixture-selection-macros" class="fixture-selection-macro-menu" role="group" aria-label="Fixture selection macros"></div></details>
             <button id="toggle-command-history" class="console-button subtle-button" type="button" aria-expanded="false">History</button>
           </div>
         </div>
@@ -54,7 +55,7 @@
         <div class="console-grid">
           <section class="console-panel fixture-sheet" aria-labelledby="fixture-sheet-title">
             <div class="console-panel-heading">
-              <div><p>Fixture sheet</p><h1 id="fixture-sheet-title">Web displays</h1></div>
+              <div><p>Fixture sheet</p><h1 id="fixture-sheet-title">Fixtures</h1></div>
               <span id="fixture-count" class="console-count">0 fixtures</span>
             </div>
             <p id="fixture-sort-hint" class="fixture-sort-hint">Order is controlled in Settings.</p>
@@ -68,26 +69,44 @@
               </div>
               <details class="fixture-group-editor">
                 <summary>Store or edit groups</summary>
-                <div class="fixture-group-editor-tools"><label>Group name<input id="fixture-group-name" maxlength="80" placeholder="Stage wash" /></label><button id="save-fixture-group" class="console-button subtle-button" type="button">Store new group</button><button id="update-fixture-group" class="console-button subtle-button" type="button" disabled>Replace members</button><button id="rename-fixture-group" class="console-button subtle-button" type="button" disabled>Rename group</button><button id="delete-fixture-group" class="console-button danger-button" type="button" disabled>Delete group</button></div>
-                <p>Store the current fixture selection as a new group, or select a pool tile to rename it, replace its members, or delete it. Group on/off preserves the current look.</p>
+                <div class="fixture-group-editor-tools"><label>New group name<input id="fixture-group-name" maxlength="80" placeholder="Stage wash" /></label><button id="save-fixture-group" class="console-button subtle-button" type="button">Store new group</button><button id="update-fixture-group" class="console-button subtle-button" type="button" disabled>Replace members</button></div>
+                <p>Store the current fixture selection as a new group, or select a pool tile to replace its members. Right-click a group tile to rename, delete, or view its API calls. Group on/off preserves the current look.</p>
               </details>
             </div>
-            <div id="fixture-grid" class="fixture-grid" aria-live="polite"></div>
+            <div id="fixture-grid" class="fixture-page-console">
+              <div class="fixture-pages-toolbar">
+                <div id="fixture-page-tabs" class="fixture-page-tabs" role="tablist" aria-label="Fixture layout pages"></div>
+                <div class="fixture-page-actions"><button id="fixture-page-add" class="console-button subtle-button" type="button">＋ Page</button></div>
+              </div>
+              <p class="fixture-page-hint">Drag a fixture grip for a smooth move preview; drag the ↘ corner to resize. Drag from the library or onto another page tab to add it there. Right-click a page tab to rename or delete that layout.</p>
+              <div id="fixture-page-canvas" class="fixture-page-canvas" role="tabpanel" aria-label="Current fixture page"></div>
+              <details id="fixture-library-details" class="fixture-library-details">
+                <summary>Fixture library · drag or add fixtures to this page</summary>
+                <div id="fixture-library" class="fixture-library" aria-label="Configured fixture library"></div>
+              </details>
+            </div>
             <p id="fixture-empty" class="console-empty" hidden>Create displays in Setup, then select them here.</p>
+            <section class="guest-fixture-console" aria-labelledby="guest-fixture-title">
+              <div class="guest-fixture-heading"><div><p>Joined phones</p><h2 id="guest-fixture-title">Phone screens</h2></div><span id="guest-fixture-count" class="console-count">0 joined</span></div>
+              <p id="guest-control-hint" class="guest-control-hint"></p>
+              <div id="guest-fixture-grid" class="guest-fixture-grid" aria-live="polite"></div>
+              <p id="guest-fixture-empty" class="console-empty" hidden>No phone screens have joined yet.</p>
+            </section>
           </section>
 
           <section class="console-panel programmer-panel" aria-labelledby="programmer-title">
             <div class="console-panel-heading">
               <div><p>Programmer</p><h1 id="programmer-title">Live output</h1></div>
-              <span id="programmer-target" class="console-count">All fixtures</span>
+              <div class="programmer-heading-tools"><span id="programmer-target" class="console-count">All fixtures</span><button id="programmer-wled-presets" class="console-button subtle-button" type="button" disabled>WLED presets</button></div>
             </div>
             <div class="attribute-tabs" aria-label="Programmer attributes">
               <button class="attribute-tab active" type="button" data-attribute="intensity" aria-pressed="true">Dimmer</button>
-              <button class="attribute-tab active" type="button" data-attribute="colour" aria-pressed="true">Colour</button>
+              <button class="attribute-tab" type="button" data-attribute="colour" aria-pressed="false">Colour</button>
               <button class="attribute-tab active" type="button" data-attribute="effect" aria-pressed="true">Effects</button>
             </div>
+            <p id="programmer-capability-note" class="console-copy programmer-capability-note" hidden>This fixture profile only supports dimmer intensity; colour and effect controls are unavailable.</p>
             <div class="programmer-attributes">
-              <label class="console-fader">
+              <label id="programmer-speed-control" class="console-fader">
                 <span>Dimmer</span>
                 <input id="program-brightness" type="range" min="0" max="100" value="80" />
                 <output id="program-brightness-output">80%</output>
@@ -97,26 +116,26 @@
                 <input id="program-speed" type="range" min="0" max="100" value="50" />
                 <output id="program-speed-output">50%</output>
               </label>
-              <div class="colour-and-chase">
+              <div id="programmer-colour-controls" class="colour-and-chase">
                 <div class="program-color-picker" aria-label="Programmer colour picker">
                   <div class="program-color-picker-heading">
-                    <label class="program-color-swatch"><span>Colour</span><input id="program-colour" type="color" value="#2EA8FF" /></label>
+                    <label class="program-color-swatch"><span>Colour</span><input id="program-colour" type="color" value="#FFFFFF" /></label>
                     <span id="program-color-preview" class="program-color-preview" aria-hidden="true"></span>
-                    <output id="program-color-hex" class="program-color-hex" aria-live="polite">#2EA8FF</output>
+                    <output id="program-color-hex" class="program-color-hex" aria-live="polite">#FFFFFF</output>
                     <div class="program-color-model" role="group" aria-label="Colour model">
                       <button class="active" type="button" data-color-mode="rgb" aria-pressed="true">RGB</button>
                       <button type="button" data-color-mode="hsi" aria-pressed="false">HSI</button>
                     </div>
                   </div>
                   <div id="program-color-rgb" class="program-color-controls" data-color-controls="rgb">
-                    <label class="program-color-channel"><span><b>R</b><small>Red</small></span><input type="range" min="0" max="255" step="1" value="46" data-color-channel="red" aria-label="Red channel slider" /><input type="number" min="0" max="255" step="1" value="46" data-color-channel="red" aria-label="Red channel value" /></label>
-                    <label class="program-color-channel"><span><b>G</b><small>Green</small></span><input type="range" min="0" max="255" step="1" value="168" data-color-channel="green" aria-label="Green channel slider" /><input type="number" min="0" max="255" step="1" value="168" data-color-channel="green" aria-label="Green channel value" /></label>
+                    <label class="program-color-channel"><span><b>R</b><small>Red</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="red" aria-label="Red channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="red" aria-label="Red channel value" /></label>
+                    <label class="program-color-channel"><span><b>G</b><small>Green</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="green" aria-label="Green channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="green" aria-label="Green channel value" /></label>
                     <label class="program-color-channel"><span><b>B</b><small>Blue</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel value" /></label>
                   </div>
                   <div id="program-color-hsi" class="program-color-controls" data-color-controls="hsi" hidden>
-                    <label class="program-color-channel"><span><b>H</b><small>Hue · °</small></span><input class="program-color-hue" type="range" min="0" max="359" step="1" value="203" data-color-channel="hue" aria-label="Hue slider" /><input type="number" min="0" max="359" step="1" value="203" data-color-channel="hue" aria-label="Hue in degrees" /></label>
-                    <label class="program-color-channel"><span><b>S</b><small>Saturation</small></span><input type="range" min="0" max="100" step="1" value="71" data-color-channel="saturation" aria-label="Saturation slider" /><input type="number" min="0" max="100" step="1" value="71" data-color-channel="saturation" aria-label="Saturation percentage" /></label>
-                    <label class="program-color-channel"><span><b>I</b><small>Intensity</small></span><input type="range" min="0" max="100" step="1" value="61" data-color-channel="intensity" aria-label="Intensity slider" /><input type="number" min="0" max="100" step="1" value="61" data-color-channel="intensity" aria-label="Intensity percentage" /></label>
+                    <label class="program-color-channel"><span><b>H</b><small>Hue · °</small></span><input class="program-color-hue" type="range" min="0" max="359" step="1" value="0" data-color-channel="hue" aria-label="Hue slider" /><input type="number" min="0" max="359" step="1" value="0" data-color-channel="hue" aria-label="Hue in degrees" /></label>
+                    <label class="program-color-channel"><span><b>S</b><small>Saturation</small></span><input type="range" min="0" max="100" step="1" value="0" data-color-channel="saturation" aria-label="Saturation slider" /><input type="number" min="0" max="100" step="1" value="0" data-color-channel="saturation" aria-label="Saturation percentage" /></label>
+                    <label class="program-color-channel"><span><b>I</b><small>Intensity</small></span><input type="range" min="0" max="100" step="1" value="100" data-color-channel="intensity" aria-label="Intensity slider" /><input type="number" min="0" max="100" step="1" value="100" data-color-channel="intensity" aria-label="Intensity percentage" /></label>
                   </div>
                 </div>
                 <button id="multi-chase-toggle" class="multi-chase-trigger" type="button" aria-pressed="false" title="Add colours to a chase"><span aria-hidden="true">＋</span><span>Add colours</span></button>
@@ -127,83 +146,62 @@
                 <button id="program-add-color" class="console-button subtle-button" type="button">＋ Add colour</button>
                 <label class="console-field"><span>Time per colour (seconds)</span><input id="program-color-step" type="number" min="0.1" max="60" step="0.1" value="0.75" /><small>How long each colour stage lasts before moving to the next.</small></label>
               </div>
-              <label class="console-field"><span>Effect</span>
+              <label id="programmer-pattern-control" class="console-field"><span>Effect</span>
                 <select id="program-pattern">
-                  <option value="solid">Solid</option><option value="breathe">Breathe</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option><option value="chase">Chase</option><option value="ramp-up">Ramp up</option><option value="ramp-down">Ramp down</option>
+                  <option value="solid">Solid</option><option value="breathe">Breathe</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option><option value="chase">Chase</option><option value="color-chase">Colour chase · fixed dimmer</option><option value="ramp-up">Ramp up</option><option value="ramp-down">Ramp down</option>
                 </select>
               </label>
-              <label class="console-field"><span>Direction</span>
+              <label id="programmer-direction-control" class="console-field"><span>Direction</span>
                 <select id="program-direction" aria-label="Effect direction"><option value="forward">Forward · section order</option><option value="reverse">Reverse · section order</option><option value="front-to-back">Front to back</option><option value="back-to-front">Back to front</option><option value="diagonal-left">Diagonal ↗</option><option value="diagonal-right">Diagonal ↘</option><option value="center-out">Center out</option><option value="edges-in">Edges in</option><option value="random">Random</option></select>
               </label>
-              <label class="console-field"><span>Tap division</span>
+              <label id="programmer-tap-control" class="console-field"><span>Tap division</span>
                 <select id="tap-division" aria-label="Tap tempo effect division"><option value="1">1:1 · every beat</option><option value="2">1:2 · every 2 beats</option><option value="4" selected>1:4 · every 4 beats</option><option value="8">1:8 · every 8 beats</option></select>
               </label>
-              <label class="console-field"><span>Fade</span>
-                <select id="program-fade"><option value="0">0 s</option><option value="250">0.25 s</option><option value="500">0.5 s</option><option value="1000" selected>1 s</option><option value="2000">2 s</option><option value="5000">5 s</option><option value="10000">10 s</option></select>
-              </label>
             </div>
-            <div class="effect-starter">
+            <div id="programmer-effect-presets" class="effect-starter">
               <div class="effect-starter-heading"><div><strong>Quick effects</strong><span>Choose a look, then tune it with the controls above. Changes are live.</span></div></div>
               <div class="effect-starter-grid" aria-label="Quick lighting effects">
                 <button class="effect-preset-card" type="button" data-effect-preset="chase" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">➜</span><strong>Chase</strong><small>Move through fixtures</small></button>
-                <button class="effect-preset-card" type="button" data-effect-preset="color-chase" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">◉</span><strong>Colour chase</strong><small>Cycle a colour palette</small></button>
+                <button class="effect-preset-card" type="button" data-effect-preset="color-chase" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">◉</span><strong>Colour chase · fixed dimmer</strong><small>Cycle colours without dimmer movement</small></button>
+                <button class="effect-preset-card" type="button" data-effect-preset="multi-color-chase" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">➰</span><strong>Multi-colour dimmer chase</strong><small>Colour palette with a moving dimmer</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="rainbow" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">🌈</span><strong>Rainbow</strong><small>Flow through hues</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="breathe" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">◌</span><strong>Breathe</strong><small>Soft intensity wave</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="sparkle" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">✦</span><strong>Sparkle</strong><small>Scattered shimmer</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="strobe" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">✴</span><strong>Strobe</strong><small>Fast on/off pulse</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="ramp-up" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">↗</span><strong>Ramp up</strong><small>Build intensity</small></button>
                 <button class="effect-preset-card" type="button" data-effect-preset="ramp-down" aria-pressed="false"><span class="effect-preset-icon" aria-hidden="true">↘</span><strong>Ramp down</strong><small>Fade intensity away</small></button>
+                <button id="screen-look-effect" class="effect-preset-card effect-preset-screen-look" type="button" aria-expanded="false" aria-controls="visual-layer-panel"><span class="effect-preset-icon" aria-hidden="true">GIF</span><strong>Screen look</strong><small>GIF, image &amp; visual layers</small></button>
               </div>
             </div>
+            <section id="visual-layer-panel" class="console-panel visual-layer-panel" aria-labelledby="visual-layers-title" hidden>
+              <div class="console-panel-heading"><div><p>Programmer effect</p><h2 id="visual-layers-title">Screen look</h2></div><span id="visual-layer-count" class="console-count">0 layers</span></div>
+              <p class="console-copy">Layer a GIF, image, video, or procedural pattern over the live output. Screen looks follow the selected fixtures and are stored with a cue. They run on WebGlow browser displays; WLED fixtures receive the base colour and lighting effect.</p>
+              <div class="visual-media-programmer">
+                <div class="visual-media-heading"><div><strong>Media layer</strong><span id="program-media-status">No media selected</span></div><label class="media-opacity-control">Opacity <output id="program-media-opacity-output">100%</output><input id="program-media-opacity" type="range" min="0" max="100" value="100" aria-label="Media layer opacity" /></label></div>
+                <form id="media-upload-form" class="console-form media-upload-form"><label>Add image, GIF, or silent video<input id="media-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" required /></label><button class="console-button go-button" type="submit">Upload media</button></form>
+                <div class="media-program-toolbar"><span id="media-storage" class="console-count">0 B stored</span><button id="apply-media" class="console-button go-button" type="button" disabled>Use selected media</button><button id="clear-media" class="console-button subtle-button" type="button">Clear media layer</button></div>
+                <div id="media-library" class="media-library" aria-label="Media library"></div>
+              </div>
+              <div class="visual-layers-heading"><div><strong>Procedural layers</strong><span>Snow, shapes, and motion patterns above the base look</span></div><button id="program-add-layer" class="console-button subtle-button" type="button">＋ Add visual layer</button></div>
+              <div id="program-visual-layers" class="visual-layer-list" aria-live="polite"></div>
+              <p id="visual-layer-empty" class="console-empty">No visual layers. Add one to build a layered look.</p>
+            </section>
             <div class="programmer-actions">
               <span id="live-programmer-status" class="live-programmer-status">Live — changes send immediately</span>
               <button id="flash-fixtures" class="console-button flash-button" type="button">Flash</button>
               <button id="make-chase" class="console-button subtle-button" type="button">Make chase</button>
             </div>
           </section>
-
-          <aside class="console-panel masters-panel" aria-labelledby="masters-title">
-            <div class="console-panel-heading"><div><p>Masters</p><h1 id="masters-title">Playback</h1></div><button id="reset-masters" class="console-button subtle-button" type="button">Reset</button></div>
-            <div class="master-toolbar">
-              <div class="master-presets" aria-label="Master presets">
-                <button class="master-preset" type="button" data-master-preset="full">Full</button>
-                <button class="master-preset" type="button" data-master-preset="half">Half</button>
-                <button class="master-preset" type="button" data-master-preset="snap">Snap</button>
-                <button id="tap-tempo" class="master-preset" type="button" aria-label="Tap tempo">Tap · — BPM</button>
-              </div>
-            </div>
-            <div id="master-deck" class="master-deck" data-layout="standard">
-              <label class="touch-fader grand-master-fader"><span>Grand</span><output id="grand-master-output">100%</output><input id="grand-master" type="range" min="0" max="100" value="100" aria-label="Grand master" /><small>Output</small></label>
-              <label class="touch-fader"><span>Rate</span><output id="rate-master-output">100%</output><input id="rate-master" type="range" min="10" max="200" value="100" aria-label="Rate master" /><small>Speed</small></label>
-              <label class="touch-fader"><span>Fade</span><output id="fade-master-output">100%</output><input id="fade-master" type="range" min="0" max="200" value="100" aria-label="Fade master" /><small>Time</small></label>
-            </div>
-            <div class="master-actions"><button id="restore-output" class="console-button subtle-button" type="button">Restore output</button><button id="master-blackout" class="console-button danger-button" type="button" aria-pressed="false">Blackout</button></div>
-          </aside>
         </div>
-
-        <section class="console-panel visual-layer-panel" aria-labelledby="visual-layers-title">
-          <div class="console-panel-heading"><div><p>Programmer layers</p><h2 id="visual-layers-title">Screen looks</h2></div><span id="visual-layer-count" class="console-count">0 layers</span></div>
-          <p class="console-copy">Layer media and moving patterns over the colour wash. These settings follow the selected fixtures and are stored when you record a cue. Visual layers run on WebGlow browser displays; WLED fixtures receive the base colour and effect.</p>
-          <div class="visual-media-programmer">
-            <div class="visual-media-heading"><div><strong>Media layer</strong><span id="program-media-status">No media selected</span></div><label class="media-opacity-control">Opacity <output id="program-media-opacity-output">100%</output><input id="program-media-opacity" type="range" min="0" max="100" value="100" aria-label="Media layer opacity" /></label></div>
-            <form id="media-upload-form" class="console-form media-upload-form"><label>Add image, GIF, or silent video<input id="media-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" required /></label><button class="console-button go-button" type="submit">Upload media</button></form>
-            <div class="media-program-toolbar"><span id="media-storage" class="console-count">0 B stored</span><button id="apply-media" class="console-button go-button" type="button" disabled>Use selected media</button><button id="clear-media" class="console-button subtle-button" type="button">Clear media layer</button></div>
-            <div id="media-library" class="media-library" aria-label="Media library"></div>
-          </div>
-          <div class="visual-layers-heading"><div><strong>Procedural layers</strong><span>Snow, shapes, and motion patterns above the base look</span></div><button id="program-add-layer" class="console-button subtle-button" type="button">＋ Add visual layer</button></div>
-          <div id="program-visual-layers" class="visual-layer-list" aria-live="polite"></div>
-          <p id="visual-layer-empty" class="console-empty">No visual layers. Add one to build a layered look.</p>
-        </section>
 
         <section class="console-panel cue-stack" aria-labelledby="cue-stack-title">
           <div class="console-panel-heading">
-            <div><p>Cues &amp; reusable hits</p><h1 id="cue-stack-title">Main playback</h1></div>
+            <div><p>Cues &amp; reusable hits</p><h1 id="cue-stack-title">No cue stack</h1></div>
             <div class="cue-console-controls">
-              <div class="cue-live-controls"><span id="active-cue" class="active-cue">Standby</span><button id="cue-back" class="console-button subtle-button" type="button">Back</button><button id="cue-go-next" class="console-button go-button" type="button">GO</button></div>
               <div class="cue-record">
                 <label>Cue <input id="cue-number" inputmode="decimal" value="1" aria-label="Cue number" /></label>
                 <label>Name <input id="cue-name" placeholder="Warm welcome" aria-label="Cue name" /></label>
-                <label>Targets <select id="cue-target-mode"><option value="selected">Selected fixtures</option><option value="guests">Audience guests · now &amp; future</option><option value="all">All fixtures · now &amp; future</option></select></label>
+                <label>Targets <select id="cue-target-mode"><option value="selected">Current selection (fixtures + phones)</option><option value="guests">Audience guests · now &amp; future</option><option value="all">All fixtures · now &amp; future</option></select></label>
                 <label class="cue-scale-toggle"><input id="cue-scale-effect" type="checkbox" /><span id="cue-scale-copy">Scale effects as fixtures join</span></label>
                 <details class="cue-advanced-editor"><summary>Timing, follow-on and notes</summary>
                   <div class="cue-advanced-grid">
@@ -228,7 +226,7 @@
           </div>
           <div class="cue-stack-manager">
             <div id="cue-stack-tabs" class="cue-stack-tabs" aria-label="Cue stacks"></div>
-            <div class="cue-stack-tools"><label>New stack / rename<input id="cue-stack-name" maxlength="80" placeholder="Song name" /></label><button id="cue-stack-earlier" class="console-button subtle-button" type="button" title="Move stack earlier">← Stack</button><button id="cue-stack-later" class="console-button subtle-button" type="button" title="Move stack later">Stack →</button><button id="create-cue-stack" class="console-button subtle-button" type="button">Create stack</button><button id="rename-cue-stack" class="console-button subtle-button" type="button">Rename active</button><button id="delete-cue-stack" class="console-button danger-button" type="button">Delete empty</button></div>
+            <div class="cue-stack-tools"><label>New stack name<input id="cue-stack-name" maxlength="80" placeholder="Song name" /></label><button id="create-cue-stack" class="console-button subtle-button" type="button">Create stack</button></div>
           </div>
           <div class="cue-edit-toolbar"><span id="cue-selection-count" class="timecode-active-sequence">No cues selected</span><button id="cue-copy-selected" class="console-button subtle-button" type="button" disabled>Copy</button><button id="cue-paste-selected" class="console-button subtle-button" type="button" disabled>Paste into stack</button><button id="cue-duplicate-selected" class="console-button subtle-button" type="button" disabled>Duplicate</button><label>Move to stack<select id="cue-move-target"></select></label><button id="cue-move-selected" class="console-button subtle-button" type="button" disabled>Move selected</button></div>
           <div class="cue-table-head" aria-hidden="true"><span>Cue</span><span>Name</span><span>Fixtures</span><span>Fade (s)</span><span>Playback</span></div>
@@ -248,7 +246,7 @@
           <div class="timecode-show-tools"><label>Cue stacks in this show<select id="timecode-show-stacks" multiple size="3" aria-label="Cue stacks included in the selected show"></select></label><button id="timecode-save-show-stacks" class="console-button subtle-button" type="button">Assign stacks</button><button id="timecode-save-template" class="console-button subtle-button" type="button">Save as template</button><label>Templates<select id="timecode-show-template"></select></label><button id="timecode-load-template" class="console-button subtle-button" type="button">Use template</button><button id="timecode-export-show" class="console-button subtle-button" type="button">Export show</button><label class="show-import-label">Import show<input id="timecode-import-show" type="file" accept=".wgshow,.json,application/json" /></label></div>
           <div id="timecode-sequence-list" class="timecode-sequence-list" aria-label="Saved song timelines"></div>
           <select id="timecode-sequence-select" class="visually-hidden" aria-label="Timeline to edit" tabindex="-1"></select>
-          <div class="timecode-sequence-tools"><span id="timecode-active-sequence" class="timecode-active-sequence">Select a song timeline</span><label class="timecode-sequence-name-edit">Rename selected<input id="timecode-sequence-rename-name" maxlength="80" /></label><button id="timecode-sequence-rename" class="console-button subtle-button" type="button">Rename</button><button id="timecode-sequence-duplicate" class="console-button subtle-button" type="button">Duplicate</button><button id="timecode-sequence-delete" class="console-button danger-button" type="button">Delete show</button></div>
+          <div class="timecode-sequence-tools"><span id="timecode-active-sequence" class="timecode-active-sequence">Select a song timeline</span><button id="timecode-sequence-duplicate" class="console-button subtle-button" type="button">Duplicate</button><button id="timecode-sequence-delete" class="console-button danger-button" type="button" hidden>Delete show</button></div>
           <div class="timecode-capture-tools"><span id="timecode-sequence-origin">LTC zero not set</span><button id="timecode-set-zero" class="console-button subtle-button" type="button">Set zero to current LTC</button><label>Trigger mode<select id="timecode-sequence-trigger-mode"><option value="manual">Manual</option><option value="automatic">Automatic</option></select></label><label><input id="timecode-sequence-loop" type="checkbox" /> Loop show</label><label>Loop count · 0 = forever<input id="timecode-sequence-loop-count" type="number" min="0" max="1000" step="1" value="0" /></label><label>Show length · ms<input id="timecode-sequence-duration-ms" type="number" min="0" step="1" value="0" /></label></div>
           <div class="timecode-capture-tools"><label>Display<select id="timecode-display-mode"><option value="timecode">SMPTE timecode</option><option value="minutes-seconds">Minutes / seconds</option><option value="milliseconds">Milliseconds</option><option value="bars-beats">Bars and beats</option><option value="beat-relative">Beat-relative</option></select></label><label>Snap<select id="timecode-snap-mode"><option value="off">Off · millisecond precision</option><option value="grid">Grid</option><option value="frame">Frames</option><option value="beat">Beats</option><option value="bar">Bars</option><option value="marker">Markers</option></select></label><label>Grid · ms<input id="timecode-grid-ms" type="number" min="1" max="60000" step="1" value="100" /></label><label>BPM<input id="timecode-bpm" type="number" min="20" max="300" step="0.1" value="120" /></label><label>Beats / bar<input id="timecode-beats-per-bar" type="number" min="1" max="16" step="1" value="4" /></label><button id="timecode-add-marker" class="console-button subtle-button" type="button">Add marker at position</button></div>
           <div id="timecode-song-record-transport" class="timecode-song-record-transport"><div><span class="timecode-label">Song clock</span><output id="timecode-song-record-clock" class="timecode-clock">00:00:00:00</output><span id="timecode-song-record-status" class="timecode-input-state">Ready · start at zero</span></div><div><button id="timecode-song-record-start" class="console-button go-button" type="button" disabled>Start song recording</button><button id="timecode-song-record-stop" class="console-button danger-button" type="button" disabled>Stop recording</button></div></div>
@@ -257,7 +255,7 @@
           <form id="timecode-event-form" class="timecode-inline-form"><label>Action<select id="timecode-event-type"><option value="cue">Cue</option><option value="stack">Cue stack</option><option value="chase">Chase</option><option value="hit">Hit</option><option value="snapshot">Macro / output look</option><option value="blackout">Blackout</option><option value="flash">Flash</option></select></label><label>Cue stack<select id="timecode-event-stack" required></select></label><label id="timecode-cue-field">Cue<select id="timecode-event-cue" required></select></label><label id="timecode-chase-field" hidden>Chase<select id="timecode-event-chase"></select></label><label id="timecode-hit-field" hidden>Hit<select id="timecode-event-hit"></select></label><label id="timecode-macro-field" hidden>Macro<select id="timecode-event-macro"></select></label><label>At<input id="timecode-event-frame" value="00:00:00:00" inputmode="numeric" required /></label><label>Duration · ms<input id="timecode-event-duration" type="number" min="0" step="1" value="1000" /></label><label>Label<input id="timecode-event-label" maxlength="80" placeholder="Drum hit or transition" /></label><button id="timecode-capture-event" class="console-button subtle-button" type="button">Use current position</button><button class="console-button go-button" type="submit">Place event</button></form>
           <div class="timecode-edit-toolbar"><span id="timecode-selection-status" class="timecode-active-sequence" aria-live="polite">No events selected</span><div><label><input id="timecode-ripple-edit" type="checkbox" /> Ripple edit</label><label>Stretch end to<input id="timecode-stretch-duration" value="00:00:04:00" aria-label="New end position for selected timeline section" /></label><button id="timecode-stretch-selection" class="console-button subtle-button" type="button" disabled>Stretch section</button><button id="timecode-quantize-events" class="console-button subtle-button" type="button" disabled title="Uses the current snap setting; Off uses the millisecond grid">Quantise selected</button><label>Zoom<input id="timecode-song-zoom" type="range" min="1" max="8" step="1" value="1" /></label><button id="timecode-event-reorder-earlier" class="console-button subtle-button" type="button" disabled>Earlier</button><button id="timecode-event-reorder-later" class="console-button subtle-button" type="button" disabled>Later</button><button id="timecode-copy-events" class="console-button subtle-button" type="button" disabled>Copy</button><button id="timecode-paste-events" class="console-button subtle-button" type="button" disabled>Paste</button><button id="timecode-duplicate-events" class="console-button subtle-button" type="button" disabled>Duplicate</button><button id="timecode-delete-events" class="console-button danger-button" type="button" disabled>Delete selected</button></div></div>
           <p class="console-copy timecode-edit-hint">Drag cues from the cue stack onto this track. Drag markers to move them; click to select, then Shift-click or Command/Ctrl-click to select more. Paste uses the position above.</p>
-          <label class="guest-toggle timecode-live-record"><input id="timecode-live-record" type="checkbox" disabled /><span>Record lighting triggers and programmer changes at the song clock or current LTC position</span></label>
+          <label class="guest-toggle timecode-live-record"><input id="timecode-live-record" type="checkbox" disabled /><span>Record programmer changes plus API cues, hits, chases, and light actions at the song clock or current LTC position</span></label>
           <div id="timecode-song-timeline" class="timecode-song-timeline" aria-label="Song cue timeline"></div>
           <div id="timecode-sequence-events" class="timecode-event-list"></div>
         </section>
@@ -270,7 +268,7 @@
               <form id="chase-form" class="console-form effect-form">
                 <input id="chase-id" type="hidden" />
                 <label>Name<input id="chase-name" maxlength="80" placeholder="Stage wave" required /></label>
-                <label>Fixture target<select id="chase-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="group">Fixture group</option></select></label>
+                <label>Target<select id="chase-target-mode"><option value="selected">Current selection (fixtures + phones)</option><option value="all">All fixtures</option><option value="group">Fixture group</option></select></label>
                 <label id="chase-group-field" hidden>Fixture group<select id="chase-group"></select></label>
                 <label>Fixture order · comma-separated IDs<input id="chase-fixture-order" placeholder="Uses current fixture order" /></label>
                 <div class="effect-form-row"><label>Direction<select id="chase-direction"><option value="forward">Forward</option><option value="reverse">Reverse</option><option value="bounce">Bounce</option><option value="random">Random</option></select></label><label>BPM<input id="chase-bpm" type="number" min="20" max="300" step="0.1" value="120" /></label><label>Rate ×<input id="chase-rate" type="number" min="0.1" max="8" step="0.1" value="1" /></label></div>
@@ -281,18 +279,51 @@
               </form>
               <div id="chase-list" class="effect-list" aria-label="Saved chases"></div>
             </section>
-            <section class="chase-hit-editor">
-              <h3>Hit generator</h3>
-              <form id="hit-form" class="console-form effect-form">
+            <section class="chase-hit-editor hit-editor" aria-label="One-shot hit editor">
+              <div class="hit-programmer-heading"><div><p>One-shot playback</p><h3>Hit programmer</h3><span>Build a temporary look, hold it, then restore what was live before.</span></div><span class="hit-programmer-badge">HIT</span></div>
+              <form id="hit-form" class="console-form hit-programmer-form">
                 <input id="hit-id" type="hidden" />
-                <label>Name<input id="hit-name" maxlength="80" placeholder="Drum accent" required /></label>
-                <label>Build from cue<select id="hit-from-cue"><option value="">Current programmer output</option></select></label>
-                <div class="effect-form-row"><label>Fixture target<select id="hit-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="guests">Audience guests</option><option value="cue">Use cue targets</option></select></label><label>Duration · ms<input id="hit-duration" type="number" min="1" max="300000" step="1" value="250" /></label></div>
-                <div class="effect-form-row"><label>Retrigger<select id="hit-policy"><option value="restart">Restart immediately</option><option value="ignore">Ignore while playing</option><option value="queue">Queue next trigger</option><option value="extend">Extend current effect</option><option value="overlap">Overlap where supported</option></select></label><label>Keyboard shortcut<input id="hit-shortcut" maxlength="32" placeholder="Press a key" /></label></div>
-                <div class="effect-form-row"><label>Color<input id="hit-color" type="color" value="#FFFFFF" /></label><label>Intensity · %<input id="hit-brightness" type="number" min="0" max="100" step="1" value="100" /></label><label>Pattern<select id="hit-pattern"><option value="solid">Solid</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="breathe">Breathe</option><option value="chase">Chase</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option></select></label><label>Speed<input id="hit-speed" type="number" min="0" max="100" step="1" value="80" /></label></div>
-                <label>Fade · ms<input id="hit-fade" type="number" min="0" max="60000" step="1" value="0" /></label>
-                <label>Notes<textarea id="hit-notes" maxlength="2000" rows="2" placeholder="Optional operator note"></textarea></label>
-                <div class="row-actions"><button class="console-button go-button" type="submit">Save hit</button><button id="hit-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
+                <label class="hit-name-field">Hit name<input id="hit-name" maxlength="80" placeholder="Drum accent" required /></label>
+                <div class="hit-programmer-source"><label>Start from<select id="hit-from-cue"><option value="">Current programmer output</option></select></label><button id="hit-use-programmer" class="console-button subtle-button" type="button">Load live look</button></div>
+                <p class="hit-help-copy">Select fixtures and phones together on Program, then use Load live look to capture the current programmer values. A changed programmer colour is captured automatically; enable Add a colour to set white explicitly. All joined-phone targets stay dynamic: new phones join the HIT and effects are re-scaled across the current group.</p>
+                <div class="hit-programmer-grid">
+                  <section class="hit-settings-card" aria-label="Hit target and timing">
+                    <h4>Target &amp; timing</h4>
+                    <label>Play on<select id="hit-target-mode"><option value="selected">Current selection</option><option value="selected-guests">Selected fixtures + all joined phones</option><option value="fixtures">All fixtures</option><option value="guests">All joined phones</option><option value="all">All fixtures + joined phones</option><option value="cue">Targets from a cue</option></select></label>
+                    <label>Hold after sweep · ms<input id="hit-duration" type="number" min="1" max="300000" step="1" value="250" /></label>
+                    <label>When triggered again<select id="hit-policy"><option value="restart">Restart now</option><option value="ignore">Ignore while active</option><option value="queue">Queue another</option><option value="extend">Extend current hit</option><option value="overlap">Overlap where supported</option></select></label>
+                  </section>
+                  <section class="hit-settings-card" aria-label="Hit look">
+                    <h4>Look</h4>
+                    <label>Intensity · %<input id="hit-brightness" type="number" min="0" max="100" step="1" value="100" /></label>
+                    <label class="hit-toggle"><input id="hit-include-color" type="checkbox" /><span>Add a colour to this HIT</span></label>
+                    <label id="hit-color-field" hidden>Colour<input id="hit-color" type="color" value="#FFFFFF" /></label>
+                    <div id="hit-effect-fields" class="hit-effect-fields">
+                      <label>Effect<select id="hit-pattern"><option value="solid">Solid</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="breathe">Breathe</option><option value="chase">Chase</option><option value="multi-chase" data-requires-color="true">Multi-colour chase</option><option value="color-chase" data-requires-color="true">Colour chase (fixed dimmer)</option><option value="rainbow" data-requires-color="true">Rainbow</option><option value="twinkle">Twinkle</option><option value="ramp-up">Ramp up</option><option value="ramp-down">Ramp down</option></select></label>
+                      <label>Effect speed · %<input id="hit-speed" type="number" min="0" max="100" step="1" value="80" /></label>
+                    </div>
+                  </section>
+                  <section class="hit-settings-card hit-sweep-card" aria-label="Incoming sweep">
+                    <h4>Bring HIT in</h4>
+                    <label class="hit-toggle"><input id="hit-sweep-in-enabled" type="checkbox" /><span>Enable incoming sweep</span></label>
+                    <div id="hit-sweep-in-options" class="hit-sweep-options" hidden>
+                      <label>Spread · ms<input id="hit-sweep-in-ms" type="number" min="0" max="60000" step="1" value="600" /></label>
+                      <label>Direction<select id="hit-sweep-in-direction"><option value="forward">Forward</option><option value="reverse">Reverse</option><option value="front-to-back">Front to back</option><option value="back-to-front">Back to front</option><option value="diagonal-left">Diagonal left</option><option value="diagonal-right">Diagonal right</option><option value="center-out">Centre out</option><option value="edges-in">Edges in</option><option value="random">Random</option></select></label>
+                    </div>
+                  </section>
+                  <section class="hit-settings-card hit-sweep-card" aria-label="Restore after HIT">
+                    <h4>Restore previous look</h4>
+                    <label class="hit-toggle"><input id="hit-sweep-out-enabled" type="checkbox" /><span>Enable restoring sweep</span></label>
+                    <div id="hit-sweep-out-options" class="hit-sweep-options" hidden>
+                      <label>Spread · ms<input id="hit-sweep-out-ms" type="number" min="0" max="60000" step="1" value="400" /></label>
+                      <label>Direction<select id="hit-sweep-out-direction"><option value="reverse">Reverse</option><option value="forward">Forward</option><option value="front-to-back">Front to back</option><option value="back-to-front">Back to front</option><option value="diagonal-left">Diagonal left</option><option value="diagonal-right">Diagonal right</option><option value="center-out">Centre out</option><option value="edges-in">Edges in</option><option value="random">Random</option></select></label>
+                    </div>
+                    <label>Fade each fixture out · ms<input id="hit-fade" type="number" min="0" max="60000" step="1" value="0" /><small>Fade is separate from the sweep spread.</small></label>
+                  </section>
+                </div>
+                <details class="hit-advanced-settings"><summary>Shortcut and notes</summary><div class="hit-advanced-grid"><label>Keyboard shortcut<input id="hit-shortcut" maxlength="32" placeholder="Press a key" /></label><label>Operator notes<textarea id="hit-notes" maxlength="2000" rows="2" placeholder="Optional note"></textarea></label></div></details>
+                <p class="hit-help-copy">A sweep spread is the time between its first and last fixture. Hold begins when the incoming sweep completes. The outgoing sweep restores the look that was live before the HIT; fade controls each fixture’s fade as it restores.</p>
+                <div class="row-actions hit-form-actions"><button class="console-button go-button" type="submit">Save hit</button><button id="hit-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
               </form>
               <div id="hit-list" class="effect-list" aria-label="Saved one-shot hits"></div>
             </section>
@@ -303,7 +334,7 @@
             <form id="macro-form" class="console-form effect-form">
               <input id="macro-id" type="hidden" />
               <label>Name<input id="macro-name" maxlength="80" placeholder="Warm stage wash" required /></label>
-              <div class="effect-form-row"><label>Fixture target<select id="macro-target-mode"><option value="selected">Selected fixtures</option><option value="all">All fixtures</option><option value="guests">Audience guests</option><option value="group">Fixture group</option></select></label><label id="macro-group-field" hidden>Fixture group<select id="macro-group"></select></label><label>Keyboard shortcut<input id="macro-shortcut" maxlength="32" placeholder="Press a key" /></label></div>
+              <div class="effect-form-row"><label>Target<select id="macro-target-mode"><option value="selected">Current selection (fixtures + phones)</option><option value="all">All fixtures</option><option value="guests">Audience guests</option><option value="group">Fixture group</option></select></label><label id="macro-group-field" hidden>Fixture group<select id="macro-group"></select></label><label>Keyboard shortcut<input id="macro-shortcut" maxlength="32" placeholder="Press a key" /></label></div>
               <div class="effect-form-row"><label>Color<input id="macro-color" type="color" value="#FFFFFF" /></label><label>Intensity · %<input id="macro-brightness" type="number" min="0" max="100" step="1" value="100" /></label><label>Pattern<select id="macro-pattern"><option value="solid">Solid</option><option value="pulse">Pulse</option><option value="strobe">Strobe</option><option value="breathe">Breathe</option><option value="chase">Chase</option><option value="rainbow">Rainbow</option><option value="twinkle">Twinkle</option></select></label><label>Speed<input id="macro-speed" type="number" min="0" max="100" step="1" value="50" /></label><label>Fade · ms<input id="macro-fade" type="number" min="0" max="60000" step="1" value="250" /></label></div>
               <label>Notes<textarea id="macro-notes" maxlength="2000" rows="2" placeholder="Optional operator note"></textarea></label>
               <div class="row-actions"><button class="console-button go-button" type="submit">Save macro</button><button id="macro-use-programmer" class="console-button subtle-button" type="button">Load current programmer look</button><button id="macro-cancel-edit" class="console-button subtle-button" type="button" hidden>Cancel edit</button></div>
@@ -345,6 +376,23 @@
         </section>
       </section>
 
+      <section id="view-deck" class="app-view" hidden>
+        <div class="view-heading"><div><p>Playback surface</p><h1>Fader deck</h1><span>Portrait console faders for cue stacks and HITs. Drag a large stack-master handle vertically; right-click any fader to rename, remove, or open its API and FreeShow controls.</span></div><button id="refresh-playback-faders" class="console-button subtle-button" type="button">Refresh</button></div>
+        <section class="console-panel playback-fader-setup">
+          <div class="console-panel-heading"><div><p>Assign playback faders</p><h2>Build your deck</h2></div><span>Up to 16 slots</span></div>
+          <form id="playback-fader-form" class="playback-fader-form">
+            <label>Slot<input id="playback-fader-slot" type="number" min="1" max="16" step="1" value="1" required /></label>
+            <label>Fader name<input id="playback-fader-name" maxlength="80" placeholder="e.g. Verse stack" /></label>
+            <label>Control<select id="playback-fader-type"><option value="stack">Cue stack</option><option value="hit">HIT</option></select></label>
+            <label>Assign to<select id="playback-fader-target" required></select></label>
+            <button class="console-button go-button" type="submit">Assign fader</button>
+          </form>
+        </section>
+        <section class="playback-fader-deck" aria-label="Playback faders">
+          <div id="playback-fader-grid" class="playback-fader-grid"><p class="console-empty">Loading playback faders…</p></div>
+        </section>
+      </section>
+
       <section id="view-monitor" class="app-view" hidden>
         <div class="view-heading"><div><p>System monitor</p><h1>Live service health</h1><span>Operational detail for diagnosing performance, connectivity, traffic, and audience participation.</span></div><button id="refresh-monitor" class="console-button subtle-button" type="button">Refresh now</button></div>
         <div class="monitor-summary" aria-live="polite"><article><span>Process CPU</span><b id="monitor-cpu">—</b></article><article><span>Process memory</span><b id="monitor-memory">—</b></article><article><span>Open displays</span><b id="monitor-sockets">—</b></article><article><span>Registered guests</span><b id="monitor-guests-count">—</b></article></div>
@@ -363,19 +411,21 @@
           <section class="console-panel">
             <div class="console-panel-heading"><div><p>New fixture</p><h1>Create fixture</h1></div></div>
             <form id="create-light-form" class="console-form">
-              <label>Fixture type <select id="new-light-kind"><option value="display">Web display</option><option value="wled">WLED device</option><option value="dmx">DMX fixture</option></select><small>Web displays open a full-screen URL. WLED devices use Wi-Fi. DMX fixtures are patched into a 512-channel universe.</small></label>
+              <label>Fixture type <select id="new-light-kind"><option value="display">Web display</option><option value="wled">WLED device</option><option value="dmx">DMX fixture</option><option value="artnet">Art-Net fixture</option></select><small>Web displays open a full-screen URL. WLED and Art-Net fixtures use the host network; DMX fixtures use a uDMX USB adapter.</small></label>
               <label>Fixture ID <input id="new-light-id" maxlength="64" placeholder="kitchen-tablet" autocomplete="off" /><small>Optional. Letters, numbers, hyphens, and underscores only.</small></label>
               <label>Fixture name <input id="new-light-name" maxlength="80" placeholder="Kitchen tablet" autocomplete="off" /></label>
               <label id="new-wled-url-field" hidden>WLED URL <input id="new-wled-url" type="url" placeholder="http://wled.local" inputmode="url" autocomplete="url" /><small>WebGlow checks this address before adding the fixture. The container must be able to reach it.</small></label>
               <label id="new-wled-segment-field" hidden>WLED segment <input id="new-wled-segment" type="number" min="0" max="255" value="0" inputmode="numeric" /><small>Use 0 for the primary segment.</small></label>
               <label id="new-dmx-profile-field" hidden>Fixture profile <select id="new-dmx-profile"></select><small>Profiles define the DMX channel count and what each channel controls.</small></label>
-              <label id="new-dmx-address-field" hidden>DMX start address <input id="new-dmx-address" type="number" min="1" max="512" value="1" inputmode="numeric" /><small>Addresses are 1–512. WebGlow rejects overlapping patches.</small></label>
+              <label id="new-dmx-address-field" hidden>Channel start address <input id="new-dmx-address" type="number" min="1" max="512" value="1" inputmode="numeric" /><small>Addresses are 1–512 within the selected DMX universe.</small></label>
+              <label id="new-artnet-address-field" hidden>Art-Net fixture IPv4 address <input id="new-artnet-address" type="text" placeholder="192.168.1.50" inputmode="decimal" autocomplete="off" /><small>Use the fixture or Art-Net node’s unicast IPv4 address.</small></label>
+              <label id="new-artnet-universe-field" hidden>Art-Net universe <input id="new-artnet-universe" type="number" min="0" max="32767" value="0" inputmode="numeric" /><small>Art-Net Port-Address 0–32767. Profiles on the same fixture and universe cannot overlap.</small></label>
               <button id="create-fixture-button" class="console-button go-button" type="submit">Create web display</button>
             </form>
           </section>
           <section class="console-panel setup-note">
-            <p>Fixture workflow</p><h1>Patch displays,<br />WLED, and DMX</h1>
-            <span>Display links, network fixtures, and DMX addresses appear together in the fixture sheet and respond to the same live programmer.</span>
+            <p>Fixture workflow</p><h1>Patch displays,<br />WLED, DMX &amp; Art-Net</h1>
+            <span>Display links, network fixtures, and channel patches appear together in the fixture sheet and respond to the same live programmer.</span>
             <div id="setup-guest-share" class="setup-guest-share" hidden><div><strong>Join the audience lights</strong><span>Scan to register a phone or tablet as a display fixture.</span></div><img id="setup-guest-qr" class="qr-code-preview" alt="QR code to join WebGlow audience lights" /></div>
           </section>
         </div>
@@ -412,7 +462,8 @@
         <div class="settings-layout">
           <nav class="settings-nav" aria-label="Settings sections">
             <button type="button" class="active" data-settings-tab="display">Display &amp; fixtures</button>
-            <button type="button" data-settings-tab="dmx">DMX</button>
+            <button type="button" data-settings-tab="phones">Phone screens</button>
+            <button type="button" data-settings-tab="dmx">DMX / Art-Net</button>
             <button type="button" data-settings-tab="playback">Playback</button>
             <button type="button" data-settings-tab="timecode">Timecode</button>
             <button type="button" data-settings-tab="permissions">Permissions</button>
@@ -429,15 +480,21 @@
             <p class="dmx-safety-note"><strong>Hardware note:</strong> DMX output is optional; browser displays, WLED fixtures, guest registration, and the programmer continue to work without this adapter. The original uDMX interface is bus-powered and not galvanically isolated. Use appropriate electrical protection.</p>
             <p class="console-copy">Fixture profiles and the 512-channel patch table are in Setup. This page reports adapter detection and output errors.</p>
           </section>
+          <section class="console-panel" data-settings-category="dmx">
+            <div class="console-panel-heading"><div><p>Optional network output</p><h1>Art-Net over IP</h1><span id="artnet-output-summary" class="console-copy">Checking network output…</span></div><button id="refresh-artnet-status" class="console-button subtle-button" type="button">Refresh status</button></div>
+            <label class="settings-control">Host network interface <select id="artnet-interface"><option value="auto">Automatic routing</option></select><small>Choose the Mac interface on the fixture's network. The choice is saved independently; output errors can also be caused by WebGlow's macOS Local Network permission.</small></label>
+            <dl id="artnet-output-details" class="console-details"></dl>
+            <div class="row-actions"><button id="artnet-discover" class="console-button go-button" type="button">Send Art-Net discovery</button></div>
+            <p class="console-copy">Art-Net output sends ArtDmx packets to each fixture’s IPv4 address on UDP port 6454. A successful send does not confirm the fixture received it. Venue VLAN, Wi-Fi client isolation, firewall rules, and broadcast restrictions can block Art-Net.</p>
+          </section>
           <section class="console-panel" data-settings-category="display">
             <div class="console-panel-heading"><div><p>Fixture sheet</p><h1>Ordering &amp; layout</h1></div></div>
-            <p class="console-copy">Choose fixture ID, audience seating order, or a custom order. In custom mode, drag fixtures in the Program view to arrange them.</p>
-            <label class="settings-control">Fixture order <select id="fixture-sort-mode"><option value="id">Fixture ID</option><option value="seat">Seating sections</option><option value="custom">Custom drag order</option></select></label>
+            <p class="console-copy">Choose how the fixture library is sorted. Use the Program page tabs to build multiple free-form layouts; the same fixture can appear on more than one page.</p>
+            <label class="settings-control">Fixture library order <select id="fixture-sort-mode"><option value="id">Fixture ID</option><option value="seat">Fixture number</option><option value="custom">Saved custom order</option></select></label>
           </section>
           <section class="console-panel" data-settings-category="playback">
-            <div class="console-panel-heading"><div><p>Playback surface</p><h1>Master deck</h1></div></div>
-            <p class="console-copy">Choose the fader deck density for the Program page. Large touch controls are intended for phone and tablet operation.</p>
-            <label class="settings-control">Deck size <select id="master-layout" aria-label="Master fader deck size"><option value="compact">Compact</option><option value="standard" selected>Standard</option><option value="large">Large touch</option></select></label>
+            <div class="console-panel-heading"><div><p>Playback surface</p><h1>Footer master controls</h1></div></div>
+            <p class="console-copy">Master faders are available in the footer playback panel. Choose whether the mouse wheel adjusts a fader while it is under the pointer.</p>
             <label class="guest-toggle master-wheel-setting"><input id="master-wheel-control" type="checkbox" /><span>Use mouse wheel over a master fader to adjust its level</span></label>
           </section>
           <section class="console-panel timecode-settings" data-settings-category="timecode" aria-labelledby="timecode-settings-title">
@@ -459,8 +516,9 @@
             </div>
           </section>
           <section class="console-panel permissions-panel" data-settings-category="permissions">
-            <div class="console-panel-heading"><div><p>Device access</p><h1>Permissions &amp; connectivity</h1></div><button id="permissions-refresh" class="console-button subtle-button" type="button">Refresh checks</button></div>
-            <p class="console-copy">WebGlow only requests microphone access for local LTC decoding. Display pages automatically request Screen Wake Lock and try a muted, nearly invisible video fallback if needed. This is best-effort: browser support, HTTPS, low-power mode, and operating-system policy can still affect it.</p>
+            <div class="console-panel-heading"><div><p>Device access</p><h1>Permissions &amp; connectivity</h1></div><div class="row-actions"><button id="permission-request-all" class="console-button go-button" type="button">Request all available permissions</button><button id="permissions-refresh" class="console-button subtle-button" type="button">Refresh checks</button></div></div>
+            <p class="console-copy">This requests the microphone for local LTC decoding and sends an Art-Net discovery packet to trigger macOS Local Network access if needed. Fullscreen still needs a direct action on a display page; Screen Wake Lock is requested automatically where supported.</p>
+            <p id="permission-all-status" class="console-copy" aria-live="polite">Only permissions WebGlow uses are requested; unavailable system prompts must be enabled in System Settings.</p>
             <div class="permission-checks">
               <article><div><strong>Microphone · LTC</strong><span id="permission-input-count">Checking inputs…</span></div><output id="permission-microphone-status">Checking permission…</output><button id="permission-request-mic" class="console-button subtle-button" type="button">Request microphone access</button></article>
               <article><div><strong>Secure browser context</strong><span>Required by browser microphone APIs</span></div><output id="permission-secure-status">Checking…</output></article>
@@ -471,11 +529,11 @@
             <div class="permission-guidance">
               <h2>If a microphone is missing</h2>
               <ol>
-                <li>Choose <b>Request microphone access</b>, approve both macOS and browser prompts, then choose <b>Refresh inputs</b> to reveal individually selectable devices.</li>
+                <li>Choose <b>Request all available permissions</b> to request microphone and local-network access, or request the microphone separately. Approve any macOS/browser prompts; then refresh inputs to reveal individually selectable devices.</li>
                 <li>On macOS, check System Settings → Privacy &amp; Security → Microphone and enable WebGlow, then restart it.</li>
                 <li>Connect/enable the input in System Settings → Sound or Audio MIDI Setup, then refresh inputs. WebGlow can list only inputs exposed by macOS and the browser.</li>
               </ol>
-              <p>For guest displays and WLED, allow WebGlow through the macOS firewall and keep the Mac and devices on a network that permits local device-to-device traffic. If you access the portal remotely, use HTTPS for browser microphone access.</p>
+              <p>WLED and Art-Net connections are made by the computer hosting the WebGlow service, not by the browser viewing the portal. On macOS, Local Network access is per app: permission granted to another lighting app does not grant it to WebGlow. Enable the exact WebGlow copy in System Settings → Privacy &amp; Security → Local Network; Terminal/curl success does not confirm that WebGlow is allowed. If it remains blocked, use a consistently Apple-signed WebGlow build: unsigned or duplicate app copies can make macOS permission tracking unreliable. WLED usually needs TCP 80 or 443, while Art-Net needs UDP 6454. For a remotely hosted portal, check the server's network. Guest displays also need local device-to-device traffic; remote browser microphone access requires HTTPS.</p>
             </div>
           </section>
           <section class="console-panel" data-settings-category="server">
@@ -531,7 +589,7 @@
           </section>
           <section class="console-panel" data-settings-category="server">
             <div class="console-panel-heading"><div><p>Automation</p><h1>API &amp; PWA</h1></div></div>
-            <p class="console-copy">Management API routes accept your portal session or a Bearer token. Generate or save a token here; changes take effect immediately. The token is stored in WebGlow's private settings file. Clearing a saved token falls back to <code>WEBGLOW_API_TOKEN</code> if it is set.</p>
+            <p class="console-copy">Management API routes accept your portal session or a Bearer token. The shared FreeShow trigger URL instead authenticates with a cue-, HIT-, song-timeline-, or playback-fader-specific <code>triggerToken</code>. Generate or save a controller token here; changes take effect immediately. The token is stored in WebGlow's private settings file. Clearing a saved token falls back to <code>WEBGLOW_API_TOKEN</code> if it is set.</p>
             <form id="api-token-form" class="console-form">
               <label>API Bearer token <input id="api-token-input" type="password" minlength="32" maxlength="256" pattern="[A-Za-z0-9_-]{32,256}" autocomplete="off" spellcheck="false" placeholder="Reveal, enter, or generate a token" required /></label>
               <div>
@@ -543,16 +601,30 @@
               </div>
             </form>
             <p id="api-token-status" class="console-copy" role="status">Loading API-token status…</p>
+            <p class="console-copy"><strong>Bitfocus Companion:</strong> use the <strong>Generic → HTTP Requests</strong> connection with Authentication set to <strong>None</strong>. In each request action, set Header to <code>{"Authorization":"Bearer YOUR_TOKEN"}</code> and replace <code>YOUR_TOKEN</code> with the token above. Bearer is not Basic or Digest. See <a href="https://bitfocus.io/connections/generic-http" target="_blank" rel="noreferrer">Bitfocus HTTP Requests documentation</a>.</p>
             <details class="api-help">
               <summary>Lighting API quick reference</summary>
-              <p>In Program and Playback, hover or focus a fixture, group, cue, chase, or hit to reveal its filled-in request and copyable cURL command. Cue cards include direct GO and stack GO/Back calls. Use the Bearer token shown above.</p>
+              <p>In Program, Playback, Setup, or Timelines, right-click a fixture, group, cue, cue stack, chase, hit, macro, song timeline, or playback fader to open its API calls and item actions. The dialog shows the full endpoint and body, with <strong>Copy URL</strong> and <strong>Copy cURL</strong>. Use the Bearer token shown above for controller calls. Right-click a cue, HIT, song timeline, or fader to manage its FreeShow trigger key. Song timelines can be retimed by dragging their cue/HIT markers.</p>
               <ul class="console-list">
                 <li><code>PATCH /api/v1/lights/:id</code> — set brightness, colour, or other output fields.</li>
                 <li><code>POST /api/v1/lights/:id/dimmer</code> — increase/decrease by a percentage, toggle, turn on, or turn off.</li>
                 <li><code>POST /api/v1/fixture-groups/:groupId/dimmer</code> — the same dimmer actions for a saved group.</li>
-                <li><code>POST /api/v1/scenes/:cueId/go</code> — run one cue; <code>POST /api/v1/cue-stacks/:stackId/go</code> or <code>/back</code> steps the stack.</li>
+                <li><code>POST /api/v1/scenes/:cueId/go</code> — run one cue; optional <code>{"fadeMs":3000}</code> overrides its fades for this run. Stack <code>go</code>/<code>back</code> endpoints accept the same override.</li>
+                <li><code>PATCH /api/v1/scenes/:sceneId</code> — send <code>stateMode:"merge"</code> to preserve unmentioned cue attributes or <code>stateMode:"replace"</code> to replace the saved look; <code>ids:[]</code> clears its targets.</li>
+                <li><code>POST /api/v1/</code> — shared FreeShow endpoint for cues, HITs, song timelines, and faders. Send <code>{"triggerToken":"item-key"}</code>; cues accept <code>fadeMs</code>, while song timelines accept <code>positionMs</code> (for example <code>42000</code> starts at 42 seconds). HITs use their saved timing; no Bearer header is needed.</li>
+                <li><code>POST /api/v1/scenes/:cueId/release</code> — fade a cue's targets off; optionally pass <code>{"fadeMs":3000}</code> to override its saved fade-out for this request (0–60000 ms).</li>
                 <li><code>POST /api/v1/chases/:chaseId/control</code> with <code>{"action":"go"}</code> runs a saved chase.</li>
-                <li><code>POST /api/v1/hits/:hitId/trigger</code> runs a saved one-shot hit.</li>
+                <li><code>POST /api/v1/hits/:hitId/trigger</code> runs a saved one-shot hit. On create/update, optional <code>sweepInMs</code>/<code>sweepOutMs</code> and direction fields set fixture spreads independently from <code>state.fadeMs</code> (per-fixture fade-out).</li>
+                <li><code>GET/POST/DELETE /api/v1/hits/:hitId/trigger-token</code> shows, generates, or revokes that HIT’s FreeShow trigger key; right-click a HIT to manage it.</li>
+                <li><code>GET/POST/DELETE /api/v1/timecode/sequences/:sequenceId/trigger-token</code> manages a song timeline trigger key. <code>POST /api/v1/timecode/sequences/:sequenceId/playback</code> accepts <code>{"action":"go","positionMs":42000}</code>, plus pause, resume, and stop actions.</li>
+                <li><code>POST /api/v1/timecode/recording/start</code> with a <code>sequenceId</code> and <code>clockMode</code> arms realtime capture; authenticated API output actions are then added to that song timeline.</li>
+                <li><code>POST /api/v1/timecode/recording/stop</code> ends capture. For controller-driven LTC, update the song-relative frame with <code>POST /api/v1/timecode/recording/position</code>.</li>
+                <li><code>PATCH /api/v1/cue-stacks/:stackId</code> accepts <code>{"mixMode":"htp","master":75}</code> for per-stack intensity mix and master. LTP chooses the most recently changed dimmer; HTP contributes the stack's highest level.</li>
+                <li><code>GET/PUT /api/v1/playback/faders</code> reads or assigns up to 16 faders; <code>POST /api/v1/playback/faders/:faderId/control</code> accepts GO, Back, pause, resume, release, or master intensity.</li>
+                <li><code>GET/POST/DELETE /api/v1/playback/faders/:faderId/trigger-token</code> manages its FreeShow key; send an optional <code>action</code> such as <code>back</code> or <code>release</code> to the shared URL.</li>
+                <li><code>GET /api/v1/playback/state</code> reports the current cue and killed/live state for each cue stack.</li>
+                <li><code>PATCH /api/v1/lights/:lightId/wled/config</code> updates a patched WLED fixture's URL and optional segment; the new connection is checked and WebGlow reapplies the saved look.</li>
+                <li><code>GET /api/v1/lights/:lightId/wled/presets</code> lists saved preset IDs/names and the active preset. <code>POST /api/v1/lights/:lightId/wled/preset</code> accepts <code>{"presetId":3}</code>; send <code>{"presetId":null}</code> to switch the segment back to Solid.</li>
               </ul>
               <p>Colour accepts a hex string such as <code>"#00D9FF"</code> or an RGB array such as <code>[0, 217, 255]</code>.</p>
             </details>
@@ -586,16 +658,17 @@
               <button class="console-button go-button" type="submit">Save cleanup policy</button>
             </form>
           </section>
-          <section class="console-panel" data-settings-category="audience">
-            <div class="console-panel-heading"><div><p>Audience layout</p><h1>Sections &amp; live roster</h1></div></div>
-            <p class="console-copy">Guests select one of these sections when joining. The top-to-bottom order is the reference for left/right, front/back, diagonal, and center/edge effects. Arrange the names to match your room; use between 1 and 12 unique names.</p>
+          <section class="console-panel phone-programming-settings" data-settings-category="phones">
+            <div class="console-panel-heading"><div><p>Joined phone control</p><h1>Phone screen mode &amp; sections</h1></div><span class="console-count">Individual or scalable</span></div>
+            <p class="console-copy">Choose Individual to address a phone by itself, or Scalable to hide per-phone tiles and program the configured sections plus one All joined phones group. Program includes a live preview for each group.</p>
             <form id="audience-behavior-form" class="console-form">
-              <label>Section names <textarea id="seat-sections" rows="4" placeholder="Left&#10;Center&#10;Right"></textarea></label>
+              <label>Phone screen control mode<select id="guest-control-mode"><option value="individual">Individual · absolute control of each phone</option><option value="scalable">Scalable · control sections and all joined phones</option></select><small class="console-copy">Scalable mode exposes each section and a separate All joined phones group.</small></label>
+              <label>Phone sections · order used for effects<textarea id="seat-sections" rows="4" placeholder="Left&#10;Centre&#10;Right"></textarea></label>
               <label class="guest-toggle"><input id="virtual-subsections-enabled" type="checkbox" /><span>Split each section into virtual subsections for more detailed effects</span></label>
               <label id="virtual-subsections-count-field" class="settings-control" hidden>Virtual subsections per section<select id="virtual-subsections-count"><option value="2">2 subsections</option><option value="3">3 subsections</option><option value="4">4 subsections</option><option value="5">5 subsections</option><option value="6">6 subsections</option><option value="7">7 subsections</option><option value="8">8 subsections</option><option value="9">9 subsections</option><option value="10">10 subsections</option><option value="11">11 subsections</option><option value="12">12 subsections</option></select></label>
               <small class="console-copy">Guests are assigned evenly to virtual subsections within their chosen section, in registration order. This does not change the section they choose when joining.</small>
               <label class="guest-toggle"><input id="auto-refresh-devices" type="checkbox" /><span>Automatically refresh fixtures when guests join</span></label>
-              <button class="console-button go-button" type="submit">Save audience settings</button>
+              <button class="console-button go-button" type="submit">Save phone screen settings</button>
             </form>
           </section>
           <section class="console-panel showfile-panel" data-settings-category="showfile">
@@ -610,6 +683,39 @@
         <div class="settings-easter-egg"><button id="settings-about" type="button" aria-label="About WebGlow" aria-expanded="false">WebGlow · 1.0</button><p id="psalm-easter-egg" class="psalm-easter-egg" hidden>“You, Lord, keep my lamp burning; my God turns my darkness into light.” — Psalm 18:28 (NIV)</p></div>
       </section>
     </main>
+    <footer id="console-footer" class="console-footer" aria-label="Live cue and programmer controls">
+      <div class="console-footer-live"><span>Active cue</span><output id="active-cue" class="active-cue">Standby</output></div>
+      <div class="console-footer-target"><span>Programmer target</span><output id="footer-programmer-target">All fixtures</output></div>
+      <label class="console-footer-fade"><span class="console-footer-fade-label">Program fade</span><select id="program-fade" aria-label="Program fade time"><option value="0">0 s</option><option value="250">0.25 s</option><option value="500">0.5 s</option><option value="1000" selected>1 s</option><option value="2000">2 s</option><option value="5000">5 s</option><option value="10000">10 s</option></select></label>
+      <div class="console-footer-playback">
+        <button id="footer-playback-toggle" class="console-footer-playback-toggle" type="button" aria-controls="footer-playback-panel" aria-expanded="false" title="Open Masters Playback">
+          <span class="console-footer-playback-title">Masters</span><small id="footer-master-summary">G 100% · R 100% · F 100%</small><span class="console-footer-playback-chevron" aria-hidden="true">⌃</span>
+        </button>
+        <aside id="footer-playback-panel" class="console-panel masters-panel footer-playback-panel" aria-labelledby="masters-title" hidden>
+          <div class="console-panel-heading"><div><p>Masters</p><h1 id="masters-title">Playback</h1></div><button id="reset-masters" class="console-button subtle-button" type="button">Reset</button></div>
+          <div class="master-toolbar">
+            <div class="master-presets" aria-label="Master presets">
+              <button class="master-preset" type="button" data-master-preset="full">Full</button>
+              <button class="master-preset" type="button" data-master-preset="half">Half</button>
+              <button class="master-preset" type="button" data-master-preset="snap">Snap</button>
+              <button id="tap-tempo" class="master-preset" type="button" aria-label="Tap tempo">Tap · — BPM</button>
+            </div>
+          </div>
+          <div id="master-deck" class="master-deck">
+            <label class="touch-fader grand-master-fader"><span>Grand</span><output id="grand-master-output">100%</output><input id="grand-master" type="range" min="0" max="100" value="100" aria-label="Grand master" /><small>Output</small></label>
+            <label class="touch-fader"><span>Rate</span><output id="rate-master-output">100%</output><input id="rate-master" type="range" min="10" max="200" value="100" aria-label="Rate master" /><small>Speed</small></label>
+            <label class="touch-fader"><span>Fade</span><output id="fade-master-output">100%</output><input id="fade-master" type="range" min="0" max="200" value="100" aria-label="Fade master" /><small>Time</small></label>
+          </div>
+          <div class="master-actions"><button id="restore-output" class="console-button subtle-button" type="button">Restore output</button><button id="master-blackout" class="console-button danger-button" type="button" aria-pressed="false">Blackout</button></div>
+        </aside>
+      </div>
+      <div class="console-footer-actions">
+        <button id="clear-programmer" class="console-button subtle-button" type="button" title="Clear programmer · Esc">Clear</button>
+        <button id="kill-active-cue" class="console-button danger-button" type="button" aria-label="Kill active cue" title="Kill the active cue using its programmed fade-out" disabled>Kill cue</button>
+        <button id="cue-back" class="console-button subtle-button" type="button" title="Go back one cue">Back</button>
+        <button id="cue-go-next" class="console-button go-button" type="button" title="Go to the next cue">GO</button>
+      </div>
+    </footer>
 
     <div id="auth-dialog" class="auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
       <form id="auth-form" class="auth-card">
@@ -635,17 +741,12 @@
     </dialog>
     <dialog id="cue-api-modal" class="qr-modal cue-api-modal" aria-labelledby="cue-api-title">
       <div class="qr-modal-card cue-api-card">
-        <button id="cue-api-modal-close" class="console-button subtle-button qr-modal-close" type="button" aria-label="Close cue API details">×</button>
-        <p class="eyebrow">External control</p>
-        <h2 id="cue-api-title">Cue API trigger</h2>
+        <button id="cue-api-modal-close" class="console-button subtle-button qr-modal-close" type="button" aria-label="Close FreeShow trigger details">×</button>
+        <p class="eyebrow">FreeShow integration</p>
+        <h2 id="cue-api-title">FreeShow trigger key</h2>
         <label>Trigger URL <input id="cue-api-url" type="text" readonly /></label>
         <button id="copy-cue-api-url" class="console-button go-button" type="button">Copy URL</button>
-        <p class="console-copy">Send a POST request. External clients must include an <code>Authorization: Bearer &lt;YOUR_TOKEN&gt;</code> header.</p>
-        <label>cURL example <textarea id="cue-api-curl" rows="3" readonly spellcheck="false"></textarea></label>
-        <button id="copy-cue-api-curl" class="console-button subtle-button" type="button">Copy cURL</button>
-        <hr class="cue-api-divider" />
-        <h3>FreeShow HTTP Emitter</h3>
-        <p class="console-copy">FreeShow sends message name/value pairs as a JSON body, not HTTP headers. Generate a key that can trigger only this cue, then add a message named <code>triggerToken</code> with the key as its value.</p>
+        <p id="cue-api-instructions" class="console-copy">Use this <code>POST</code> URL in FreeShow’s HTTP Emitter. FreeShow sends message name/value pairs as a JSON body, not HTTP headers. Add a message named <code>triggerToken</code> with this item’s key as its value.</p>
         <label>Message name <input type="text" value="triggerToken" readonly /></label>
         <label>Message value <input id="cue-trigger-key" type="password" autocomplete="off" readonly /></label>
         <div class="cue-trigger-actions">
@@ -654,7 +755,52 @@
           <button id="generate-cue-trigger-key" class="console-button go-button" type="button">Generate / rotate key</button>
           <button id="revoke-cue-trigger-key" class="console-button danger-button" type="button">Revoke key</button>
         </div>
-        <p id="cue-trigger-key-status" class="console-copy" role="status">No key loaded. Generate or show this cue's trigger key.</p>
+        <p id="cue-trigger-key-status" class="console-copy" role="status">No key loaded. Generate or show this item's trigger key.</p>
+      </div>
+    </dialog>
+    <dialog id="cue-update-dialog" class="api-call-dialog cue-update-dialog" aria-labelledby="cue-update-dialog-title">
+      <div class="api-call-dialog-card cue-update-dialog-card">
+        <button id="cue-update-dialog-close" class="console-button subtle-button api-call-dialog-close" type="button" aria-label="Close cue update options">×</button>
+        <p class="eyebrow">Cue update</p>
+        <h2 id="cue-update-dialog-title">Update cue</h2>
+        <p id="cue-update-dialog-summary" class="console-copy"></p>
+        <div class="cue-update-choices">
+          <button id="cue-update-merge" class="cue-update-choice" type="button"><strong>Merge selected attributes</strong><span>Save active programmer attributes and preserve everything else already stored in this cue.</span></button>
+          <button id="cue-update-overwrite" class="cue-update-choice" type="button"><strong>Overwrite saved look</strong><span>Replace this cue’s output data with selected programmer attributes. Unselected output attributes are cleared.</span></button>
+          <button id="cue-update-remove" class="cue-update-choice destructive" type="button"><strong>Remove selected fixtures</strong><span id="cue-update-remove-summary">Remove selected fixtures or joined phones from this cue without changing its saved look.</span></button>
+        </div>
+        <button id="cue-update-cancel" class="console-button subtle-button" type="button">Cancel</button>
+      </div>
+    </dialog>
+    <dialog id="wled-preset-dialog" class="qr-modal cue-api-modal" aria-labelledby="wled-preset-title">
+      <div class="qr-modal-card cue-api-card">
+        <button id="wled-preset-close" class="console-button subtle-button qr-modal-close" type="button" aria-label="Close WLED presets">×</button>
+        <p class="eyebrow">WLED fixture</p>
+        <h2 id="wled-preset-title">Saved presets</h2>
+        <p id="wled-preset-status" class="console-copy">Load the saved preset names directly from WLED.</p>
+        <label id="wled-preset-target-field" hidden>Fixture<select id="wled-preset-target"></select></label>
+        <label>Preset saved on WLED<select id="wled-preset-select"><option value="">Choose a preset</option></select></label>
+        <div class="cue-trigger-actions"><button id="wled-preset-refresh" class="console-button subtle-button" type="button">Refresh names</button><button id="wled-preset-apply" class="console-button go-button" type="button" disabled>Apply preset</button><button id="wled-preset-off" class="console-button subtle-button" type="button" disabled>Turn preset off</button></div>
+        <p class="console-copy">Turning a preset off switches this segment back to WLED’s Solid effect. The next colour or effect change then applies across the whole segment.</p>
+      </div>
+    </dialog>
+    <dialog id="resource-name-dialog" class="api-call-dialog resource-name-dialog" aria-labelledby="resource-name-title">
+      <form id="resource-name-form" class="api-call-dialog-card resource-name-dialog-card" method="dialog">
+        <button id="resource-name-close" class="console-button subtle-button api-call-dialog-close" type="button" aria-label="Cancel rename">×</button>
+        <p class="eyebrow">Edit label</p>
+        <h2 id="resource-name-title">Rename</h2>
+        <label for="resource-name-value">Name</label>
+        <input id="resource-name-value" maxlength="80" required autocomplete="off" />
+        <div class="resource-name-actions"><button id="resource-name-cancel" class="console-button subtle-button" type="button">Cancel</button><button id="resource-name-save" class="console-button go-button" type="submit" value="save">Save name</button></div>
+      </form>
+    </dialog>
+    <dialog id="api-call-dialog" class="api-call-dialog" aria-labelledby="api-call-dialog-title">
+      <div class="api-call-dialog-card">
+        <button id="api-call-dialog-close" class="console-button subtle-button api-call-dialog-close" type="button" aria-label="Close API details">×</button>
+        <p class="eyebrow">Copy-ready control</p>
+        <h2 id="api-call-dialog-title">API request</h2>
+        <p class="console-copy">Right-click a fixture, group, cue, cue stack, chase, hit, or macro to open these examples again. Replace <code>&lt;YOUR_TOKEN&gt;</code> with your controller API token.</p>
+        <div id="api-call-dialog-requests" class="api-call-dialog-requests"></div>
       </div>
     </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

@@ -1,12 +1,15 @@
 import { EventEmitter } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { isIPv4 } from 'node:net';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import { ApiError } from './errors.js';
 import {
   DEFAULT_LIGHT_STATE,
+  LEGACY_DEFAULT_PROGRAMMER_COLOR,
   isPattern,
+  type ArtNetFixtureConfig,
   type CreateLightInput,
   type DmxFixtureConfig,
   type FixtureKind,
@@ -27,6 +30,7 @@ function cloneLight(light: LightResource): LightResource {
   return {
     ...light,
     kind: light.kind ?? 'display',
+    ...(light.artnet ? { artnet: { ...light.artnet } } : {}),
     state: {
       ...DEFAULT_LIGHT_STATE,
       ...light.state,
@@ -69,6 +73,15 @@ function hasDmxShape(value: unknown): value is DmxFixtureConfig {
     Number.isInteger(dmx.startAddress) && (dmx.startAddress as number) >= 1 && (dmx.startAddress as number) <= 512;
 }
 
+function hasArtNetShape(value: unknown): value is ArtNetFixtureConfig {
+  if (typeof value !== 'object' || value === null) return false;
+  const artnet = value as Partial<ArtNetFixtureConfig>;
+  return typeof artnet.address === 'string' && isIPv4(artnet.address) &&
+    Number.isInteger(artnet.universe) && (artnet.universe as number) >= 0 && (artnet.universe as number) <= 32767 &&
+    typeof artnet.profileId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(artnet.profileId) &&
+    Number.isInteger(artnet.startAddress) && (artnet.startAddress as number) >= 1 && (artnet.startAddress as number) <= 512;
+}
+
 function hasVisualLayers(value: unknown): boolean {
   if (!Array.isArray(value) || value.length > 8) return false;
   return value.every((entry) => {
@@ -95,7 +108,8 @@ function hasPersistedLightShape(value: unknown): value is LightResource {
     typeof light.id === 'string' &&
     typeof light.name === 'string' &&
     (light.fixtureNumber === undefined || (Number.isInteger(light.fixtureNumber) && light.fixtureNumber >= 1 && light.fixtureNumber <= 9999)) &&
-    (light.kind === undefined || light.kind === 'display' || (light.kind === 'wled' && hasWledShape(light.wled)) || (light.kind === 'dmx' && hasDmxShape(light.dmx))) &&
+    (light.kind === undefined || light.kind === 'display' || (light.kind === 'wled' && hasWledShape(light.wled)) || (light.kind === 'dmx' && hasDmxShape(light.dmx)) || (light.kind === 'artnet' && hasArtNetShape(light.artnet))) &&
+    (light.wledPreset === undefined || (typeof light.wledPreset === 'object' && light.wledPreset !== null && Number.isInteger(light.wledPreset.id) && typeof light.wledPreset.name === 'string')) &&
     (light.guest === undefined || (light.kind === 'display' && hasGuestShape(light.guest))) &&
     typeof light.revision === 'number' &&
     typeof light.updatedAt === 'string' &&
@@ -135,6 +149,7 @@ export class LightStore {
       return;
     }
 
+    let migratedLegacyBlue = false;
     try {
       const raw = await readFile(this.dataFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<PersistedLights>;
@@ -143,7 +158,18 @@ export class LightStore {
         throw new Error('The saved light state does not match the expected format.');
       }
 
-      for (const light of parsed.lights) this.lights.set(light.id, cloneLight(light));
+      for (const light of parsed.lights) {
+        const normalized = cloneLight(light);
+        if (normalized.state.color.toUpperCase() === LEGACY_DEFAULT_PROGRAMMER_COLOR && normalized.state.pattern === 'solid') {
+          normalized.state = { ...normalized.state, color: '#FFFFFF' };
+          delete normalized.state.colors;
+          delete normalized.state.colorTransition;
+          delete normalized.state.colorTransitions;
+          delete normalized.state.colorStepMs;
+          migratedLegacyBlue = true;
+        }
+        this.lights.set(light.id, normalized);
+      }
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw new Error(`Unable to load saved lights from ${this.dataFile}: ${String(error)}`);
@@ -160,7 +186,7 @@ export class LightStore {
       assigned.add(fixtureNumber);
       migratedFixtureNumbers = true;
     }
-    if (migratedFixtureNumbers) await this.persist();
+    if (migratedFixtureNumbers || migratedLegacyBlue) await this.persist();
     this.initialized = true;
   }
 
@@ -201,6 +227,7 @@ export class LightStore {
       kind,
       ...(kind === 'wled' && input.wled ? { wled: input.wled } : {}),
       ...(kind === 'dmx' && input.dmx ? { dmx: input.dmx } : {}),
+      ...(kind === 'artnet' && input.artnet ? { artnet: { ...input.artnet } } : {}),
       ...(kind === 'display' && input.guest ? { guest: input.guest } : {}),
       state: {
         ...DEFAULT_LIGHT_STATE,
@@ -226,6 +253,28 @@ export class LightStore {
   async update(id: string, patch: LightPatch): Promise<LightResource | undefined> {
     const result = await this.updateMany([{ id, patch }]);
     return result[0];
+  }
+
+  async updateWledConfig(id: string, wled: WledFixtureConfig): Promise<LightResource | undefined> {
+    const current = this.lights.get(id);
+    if (!current || current.kind !== 'wled') return current ? cloneLight(current) : undefined;
+    const previous = cloneLight(current);
+    const next: LightResource = {
+      ...current,
+      wled: { ...wled },
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    delete next.wledPreset;
+    this.lights.set(id, next);
+    try {
+      await this.persist();
+    } catch (error) {
+      this.lights.set(id, previous);
+      throw error;
+    }
+    this.events.emit('changed', cloneLight(next));
+    return cloneLight(next);
   }
 
   /** Replace the operator-patched fixtures while retaining QR-registered guest lights. */
@@ -374,6 +423,44 @@ export class LightStore {
     return cloneLight(next);
   }
 
+  async updateArtNetPatch(id: string, artnet: ArtNetFixtureConfig): Promise<LightResource | undefined> {
+    const current = this.lights.get(id);
+    if (!current || current.kind !== 'artnet') return current ? cloneLight(current) : undefined;
+    const next: LightResource = {
+      ...current,
+      artnet: { ...artnet },
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    this.lights.set(id, next);
+    try {
+      await this.persist();
+    } catch (error) {
+      this.lights.set(id, current);
+      throw error;
+    }
+    this.events.emit('changed', cloneLight(next));
+    return cloneLight(next);
+  }
+
+  async updateWledPreset(id: string, preset: { id: number; name: string } | undefined): Promise<LightResource | undefined> {
+    const current = this.lights.get(id);
+    if (!current || current.kind !== 'wled') return current ? cloneLight(current) : undefined;
+    if (current.wledPreset?.id === preset?.id && current.wledPreset?.name === preset?.name) return cloneLight(current);
+    const next: LightResource = { ...current, revision: current.revision + 1, updatedAt: new Date().toISOString() };
+    if (preset) next.wledPreset = { ...preset };
+    else delete next.wledPreset;
+    this.lights.set(id, next);
+    try {
+      await this.persist();
+    } catch (error) {
+      this.lights.set(id, current);
+      throw error;
+    }
+    this.events.emit('changed', cloneLight(next));
+    return cloneLight(next);
+  }
+
   onChange(listener: (light: LightResource) => void): () => void {
     this.events.on('changed', listener);
     return () => this.events.off('changed', listener);
@@ -423,9 +510,9 @@ export class LightStore {
       ...(patch.on === undefined ? {} : { on: patch.on }),
       ...(patch.brightness === undefined ? {} : { brightness: patch.brightness }),
       ...(patch.color === undefined ? {} : { color: patch.color }),
-      ...(patch.colors === undefined ? {} : { colors: [...patch.colors] }),
+      ...(patch.colors === undefined ? {} : { colors: patch.colors ? [...patch.colors] : undefined }),
       ...(patch.colorTransition === undefined ? {} : { colorTransition: patch.colorTransition }),
-      ...(patch.colorTransitions === undefined ? {} : { colorTransitions: [...patch.colorTransitions] }),
+      ...(patch.colorTransitions === undefined ? {} : { colorTransitions: patch.colorTransitions ? [...patch.colorTransitions] : undefined }),
       ...(patch.colorStepMs === undefined ? {} : { colorStepMs: patch.colorStepMs }),
       ...(patch.pattern === undefined ? {} : { pattern: patch.pattern }),
       ...(patch.speed === undefined ? {} : { speed: patch.speed }),

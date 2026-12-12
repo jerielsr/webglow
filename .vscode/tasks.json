@@ -29,6 +29,32 @@
 			],
 			"isBackground": false,
 			"group": "build"
+		},
+		{
+			"label": "Build macOS DMG",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"run",
+				"desktop:mac"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Build WebGlow app",
+			"type": "shell",
+			"command": "npm",
+			"args": [
+				"run",
+				"build"
+			],
+			"isBackground": false,
+			"problemMatcher": [
+				"$tsc"
+			],
+			"group": "build"
 		}
 	]
 }

@@ -8,8 +8,8 @@
   const SOCKET_CONNECT_TIMEOUT_MS = 8_000;
   const MIN_EFFECT_HZ = 0.05;
   const MAX_EFFECT_HZ = 3;
-  const ALLOWED_PATTERNS = new Set(["solid", "breathe", "pulse", "strobe", "rainbow", "chase", "twinkle", "ramp-up", "ramp-down", "multi-chase"]);
-  const VISUAL_LAYER_PATTERNS = new Set(["snowflakes", "squares", "orbit"]);
+  const ALLOWED_PATTERNS = new Set(["solid", "breathe", "pulse", "strobe", "rainbow", "chase", "twinkle", "ramp-up", "ramp-down", "multi-chase", "color-chase"]);
+  const VISUAL_LAYER_PATTERNS = new Set(["snowflakes", "squares", "orbit", "bar-sweep"]);
 
   const canvas = document.querySelector("#light-canvas");
   const context = canvas.getContext("2d", { alpha: false });
@@ -200,6 +200,7 @@
     return value.slice(0, 8).filter((layer) => layer && typeof layer === "object" && VISUAL_LAYER_PATTERNS.has(layer.pattern)).map((layer, index) => ({
       id: typeof layer.id === "string" ? layer.id : `layer-${index + 1}`,
       pattern: layer.pattern,
+      direction: ["top-to-bottom", "bottom-to-top", "left-to-right", "right-to-left"].includes(layer.direction) ? layer.direction : "top-to-bottom",
       color: normaliseColor(layer.color, "#EAF8FF"),
       opacity: clamp(layer.opacity, 0, 100, 68),
       density: Math.round(clamp(layer.density, 1, 120, 30)),
@@ -788,6 +789,22 @@
         context.arc(centerX + Math.cos(angle) * radius, centerY + Math.sin(angle) * radius, dot, 0, Math.PI * 2);
         context.fill();
       }
+    } else if (layer.pattern === "bar-sweep") {
+      const phase = ((elapsedSeconds * frequency + light.state.phaseOffset) % 1 + 1) % 1;
+      const thickness = Math.max(4, minDimension * (0.025 + layer.size / 100 * 0.11));
+      context.shadowColor = color;
+      context.shadowBlur = Math.max(5, thickness * 0.8);
+      if (layer.direction === "left-to-right" || layer.direction === "right-to-left") {
+        const x = layer.direction === "left-to-right"
+          ? phase * (canvasWidth + thickness) - thickness
+          : canvasWidth - phase * (canvasWidth + thickness);
+        context.fillRect(x, 0, thickness, canvasHeight);
+      } else {
+        const y = layer.direction === "top-to-bottom"
+          ? phase * (canvasHeight + thickness) - thickness
+          : canvasHeight - phase * (canvasHeight + thickness);
+        context.fillRect(0, y, canvasWidth, thickness);
+      }
     }
     context.restore();
   }
@@ -824,7 +841,7 @@
     // travel across independent browser displays instead of making every
     // phone breathe, strobe, or cycle colour in lockstep.
     const phaseCycles = elapsedSeconds * frequency + state.phaseOffset;
-    if (state.pattern === "multi-chase" && state.colors.length > 1) {
+    if ((state.pattern === "multi-chase" || state.pattern === "color-chase") && state.colors.length > 1) {
       const stagePosition = elapsedSeconds * 1000 / state.colorStepMs + state.phaseOffset * state.colors.length;
       const stage = Math.floor(stagePosition);
       const colorIndex = ((stage % state.colors.length) + state.colors.length) % state.colors.length;
@@ -1043,7 +1060,7 @@
         window.localStorage.removeItem("webglow.guest-session");
         window.localStorage.removeItem("webglow.guest-profile");
       } catch {}
-      window.location.replace("/join");
+      window.location.replace("/");
     } catch (error) {
       leaveLightMessage.textContent = error instanceof Error ? error.message : "Could not remove this device right now.";
       leaveLightButton.disabled = false;

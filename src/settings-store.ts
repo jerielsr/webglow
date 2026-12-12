@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 import { ApiError } from './errors.js';
 import { HISTORY_RETENTIONS, type HistoryRetention } from './command-history-store.js';
-import type { FixtureGroupResource } from './types.js';
+import type { FixtureGroupResource, FixturePageResource, PlaybackFaderResource } from './types.js';
 
 const scrypt = promisify(scryptCallback);
 
@@ -22,6 +22,10 @@ interface PersistedSettings {
   apiToken?: string;
   passwordResetToken?: string;
   cueTriggerTokens?: Record<string, string>;
+  hitTriggerTokens?: Record<string, string>;
+  sequenceTriggerTokens?: Record<string, string>;
+  playbackFaderTriggerTokens?: Record<string, string>;
+  playbackFaders?: PlaybackFaderResource[];
   cloudflaredToken?: string;
   cloudflaredHostname?: string;
   cloudflaredAutoStart?: boolean;
@@ -36,7 +40,10 @@ interface PersistedSettings {
   virtualSubsectionsCount?: number;
   fixtureSortMode?: 'id' | 'seat' | 'custom';
   fixtureOrder?: string[];
+  fixturePages?: FixturePageResource[];
+  guestControlMode?: 'individual' | 'scalable';
   fixtureGroups?: FixtureGroupResource[];
+  artnetInterface?: string;
   portalAccount?: PortalAccount;
 }
 
@@ -53,7 +60,11 @@ export interface PublicSettings {
   virtualSubsectionsCount: number;
   fixtureSortMode: 'id' | 'seat' | 'custom';
   fixtureOrder: string[];
+  fixturePages: FixturePageResource[];
+  guestControlMode: 'individual' | 'scalable';
   fixtureGroups: FixtureGroupResource[];
+  artnetInterface: string;
+  playbackFaders: PlaybackFaderResource[];
 }
 
 export interface CloudflaredSettings {
@@ -70,6 +81,10 @@ function cloneSettings(settings: PersistedSettings): PersistedSettings {
     ...(settings.apiToken ? { apiToken: settings.apiToken } : {}),
     ...(settings.passwordResetToken ? { passwordResetToken: settings.passwordResetToken } : {}),
     ...(settings.cueTriggerTokens ? { cueTriggerTokens: { ...settings.cueTriggerTokens } } : {}),
+    ...(settings.hitTriggerTokens ? { hitTriggerTokens: { ...settings.hitTriggerTokens } } : {}),
+    ...(settings.sequenceTriggerTokens ? { sequenceTriggerTokens: { ...settings.sequenceTriggerTokens } } : {}),
+    ...(settings.playbackFaderTriggerTokens ? { playbackFaderTriggerTokens: { ...settings.playbackFaderTriggerTokens } } : {}),
+    ...(settings.playbackFaders ? { playbackFaders: settings.playbackFaders.map((fader) => ({ ...fader })) } : {}),
     ...(settings.cloudflaredToken ? { cloudflaredToken: settings.cloudflaredToken } : {}),
     ...(settings.cloudflaredHostname ? { cloudflaredHostname: settings.cloudflaredHostname } : {}),
     ...(settings.cloudflaredAutoStart === undefined ? {} : { cloudflaredAutoStart: settings.cloudflaredAutoStart }),
@@ -84,7 +99,10 @@ function cloneSettings(settings: PersistedSettings): PersistedSettings {
     ...(settings.virtualSubsectionsCount === undefined ? {} : { virtualSubsectionsCount: settings.virtualSubsectionsCount }),
     ...(settings.fixtureSortMode ? { fixtureSortMode: settings.fixtureSortMode } : {}),
     ...(settings.fixtureOrder ? { fixtureOrder: [...settings.fixtureOrder] } : {}),
+    ...(settings.fixturePages ? { fixturePages: settings.fixturePages.map((page) => ({ ...page, placements: page.placements.map((placement) => ({ ...placement })) })) } : {}),
+    ...(settings.guestControlMode ? { guestControlMode: settings.guestControlMode } : {}),
     ...(settings.fixtureGroups ? { fixtureGroups: settings.fixtureGroups.map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })) } : {}),
+    ...(settings.artnetInterface ? { artnetInterface: settings.artnetInterface } : {}),
     ...(settings.portalAccount ? { portalAccount: { ...settings.portalAccount } } : {}),
   };
 }
@@ -101,6 +119,13 @@ function hasSettingsShape(value: unknown): value is PersistedSettings {
     (settings.apiToken === undefined || typeof settings.apiToken === 'string') &&
     (settings.passwordResetToken === undefined || typeof settings.passwordResetToken === 'string') &&
     (settings.cueTriggerTokens === undefined || (typeof settings.cueTriggerTokens === 'object' && settings.cueTriggerTokens !== null && !Array.isArray(settings.cueTriggerTokens) && Object.values(settings.cueTriggerTokens).every((token) => typeof token === 'string'))) &&
+    (settings.hitTriggerTokens === undefined || (typeof settings.hitTriggerTokens === 'object' && settings.hitTriggerTokens !== null && !Array.isArray(settings.hitTriggerTokens) && Object.values(settings.hitTriggerTokens).every((token) => typeof token === 'string'))) &&
+    (settings.sequenceTriggerTokens === undefined || (typeof settings.sequenceTriggerTokens === 'object' && settings.sequenceTriggerTokens !== null && !Array.isArray(settings.sequenceTriggerTokens) && Object.values(settings.sequenceTriggerTokens).every((token) => typeof token === 'string'))) &&
+    (settings.playbackFaderTriggerTokens === undefined || (typeof settings.playbackFaderTriggerTokens === 'object' && settings.playbackFaderTriggerTokens !== null && !Array.isArray(settings.playbackFaderTriggerTokens) && Object.values(settings.playbackFaderTriggerTokens).every((token) => typeof token === 'string'))) &&
+    (settings.playbackFaders === undefined || (Array.isArray(settings.playbackFaders) && settings.playbackFaders.length <= 16 && settings.playbackFaders.every((fader) =>
+      typeof fader === 'object' && fader !== null && typeof fader.id === 'string' && Number.isInteger(fader.slot) && fader.slot >= 1 && fader.slot <= 16 &&
+      typeof fader.name === 'string' && (fader.targetType === 'stack' || fader.targetType === 'hit') && typeof fader.targetId === 'string') &&
+      new Set(settings.playbackFaders.map((fader) => fader.slot)).size === settings.playbackFaders.length)) &&
     (settings.cloudflaredToken === undefined || typeof settings.cloudflaredToken === 'string') &&
     (settings.cloudflaredHostname === undefined || typeof settings.cloudflaredHostname === 'string') &&
     (settings.cloudflaredAutoStart === undefined || typeof settings.cloudflaredAutoStart === 'boolean') &&
@@ -115,9 +140,16 @@ function hasSettingsShape(value: unknown): value is PersistedSettings {
     (settings.virtualSubsectionsCount === undefined || (Number.isInteger(settings.virtualSubsectionsCount) && settings.virtualSubsectionsCount >= 2 && settings.virtualSubsectionsCount <= 12)) &&
     (settings.fixtureSortMode === undefined || ['id', 'seat', 'custom'].includes(settings.fixtureSortMode)) &&
     (settings.fixtureOrder === undefined || (Array.isArray(settings.fixtureOrder) && settings.fixtureOrder.every((id) => typeof id === 'string' && id.length <= 64))) &&
+    (settings.fixturePages === undefined || (Array.isArray(settings.fixturePages) && settings.fixturePages.length <= 12 && settings.fixturePages.every((page) =>
+      typeof page === 'object' && page !== null && typeof page.id === 'string' && typeof page.name === 'string' && Array.isArray(page.placements) && page.placements.every((placement) =>
+        typeof placement === 'object' && placement !== null && typeof placement.fixtureId === 'string' && typeof placement.x === 'number' && Number.isFinite(placement.x) && typeof placement.y === 'number' && Number.isFinite(placement.y) &&
+        (placement.width === undefined || (typeof placement.width === 'number' && Number.isFinite(placement.width) && placement.width >= 12 && placement.width <= 100)) &&
+        (placement.height === undefined || (typeof placement.height === 'number' && Number.isFinite(placement.height) && placement.height >= 80 && placement.height <= 600)))))) &&
+    (settings.guestControlMode === undefined || ['individual', 'scalable'].includes(settings.guestControlMode)) &&
     (settings.fixtureGroups === undefined || (Array.isArray(settings.fixtureGroups) && settings.fixtureGroups.every((group) =>
       typeof group === 'object' && group !== null && typeof group.id === 'string' && typeof group.name === 'string' &&
       typeof group.updatedAt === 'string' && Array.isArray(group.fixtureIds) && group.fixtureIds.every((id) => typeof id === 'string')))) &&
+    (settings.artnetInterface === undefined || (typeof settings.artnetInterface === 'string' && settings.artnetInterface.length > 0 && settings.artnetInterface.length <= 128 && settings.artnetInterface.trim() === settings.artnetInterface && !/[\u0000-\u001f]/.test(settings.artnetInterface))) &&
     (account === undefined ||
       (typeof account.username === 'string' &&
         typeof account.passwordSalt === 'string' &&
@@ -172,12 +204,16 @@ export class SettingsStore {
       guestInactivityHours: this.settings.guestInactivityHours ?? 24,
       guestRememberHours: this.settings.guestRememberHours ?? 24,
       autoRefreshDevices: this.settings.autoRefreshDevices !== false,
-      seatSections: [...(this.settings.seatSections ?? ['Left', 'Center', 'Right'])],
+      seatSections: [...(this.settings.seatSections ?? ['Left', 'Centre', 'Right'])],
       virtualSubsectionsEnabled: this.settings.virtualSubsectionsEnabled === true,
       virtualSubsectionsCount: this.settings.virtualSubsectionsCount ?? 3,
       fixtureSortMode: this.settings.fixtureSortMode ?? 'id',
       fixtureOrder: [...(this.settings.fixtureOrder ?? [])],
+      fixturePages: (this.settings.fixturePages ?? []).map((page) => ({ ...page, placements: page.placements.map((placement) => ({ ...placement })) })),
+      guestControlMode: this.settings.guestControlMode ?? 'individual',
       fixtureGroups: (this.settings.fixtureGroups ?? []).map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })),
+      artnetInterface: this.settings.artnetInterface ?? 'auto',
+      playbackFaders: (this.settings.playbackFaders ?? []).map((fader) => ({ ...fader })),
     };
   }
 
@@ -281,6 +317,78 @@ export class SettingsStore {
     }
   }
 
+  getHitTriggerToken(hitId: string): string | undefined {
+    const tokens = this.settings.hitTriggerTokens;
+    return tokens && Object.hasOwn(tokens, hitId) ? tokens[hitId] : undefined;
+  }
+
+  async setHitTriggerToken(hitId: string, token: string | undefined): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    const entries = Object.entries(this.settings.hitTriggerTokens ?? {}).filter(([id]) => id !== hitId);
+    if (token !== undefined) entries.push([hitId, token]);
+    const hitTriggerTokens = Object.fromEntries(entries);
+    this.settings = {
+      ...this.settings,
+      hitTriggerTokens: Object.keys(hitTriggerTokens).length ? hitTriggerTokens : undefined,
+    };
+    try {
+      await this.persist();
+    } catch (error) {
+      this.settings = previous;
+      throw error;
+    }
+  }
+
+  getSequenceTriggerToken(sequenceId: string): string | undefined {
+    const tokens = this.settings.sequenceTriggerTokens;
+    return tokens && Object.hasOwn(tokens, sequenceId) ? tokens[sequenceId] : undefined;
+  }
+
+  async setSequenceTriggerToken(sequenceId: string, token: string | undefined): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    const entries = Object.entries(this.settings.sequenceTriggerTokens ?? {}).filter(([id]) => id !== sequenceId);
+    if (token !== undefined) entries.push([sequenceId, token]);
+    const sequenceTriggerTokens = Object.fromEntries(entries);
+    this.settings = { ...this.settings, sequenceTriggerTokens: Object.keys(sequenceTriggerTokens).length ? sequenceTriggerTokens : undefined };
+    try { await this.persist(); } catch (error) { this.settings = previous; throw error; }
+  }
+
+  async retainSequenceTriggerTokens(sequenceIds: ReadonlySet<string>): Promise<void> {
+    const existing = this.settings.sequenceTriggerTokens ?? {};
+    const retained = Object.fromEntries(Object.entries(existing).filter(([id]) => sequenceIds.has(id)));
+    if (Object.keys(retained).length === Object.keys(existing).length) return;
+    const previous = cloneSettings(this.settings);
+    this.settings = { ...this.settings, sequenceTriggerTokens: Object.keys(retained).length ? retained : undefined };
+    try { await this.persist(); } catch (error) { this.settings = previous; throw error; }
+  }
+
+  getPlaybackFaderTriggerToken(faderId: string): string | undefined {
+    const tokens = this.settings.playbackFaderTriggerTokens;
+    return tokens && Object.hasOwn(tokens, faderId) ? tokens[faderId] : undefined;
+  }
+
+  async setPlaybackFaderTriggerToken(faderId: string, token: string | undefined): Promise<void> {
+    const previous = cloneSettings(this.settings);
+    const entries = Object.entries(this.settings.playbackFaderTriggerTokens ?? {}).filter(([id]) => id !== faderId);
+    if (token !== undefined) entries.push([faderId, token]);
+    const playbackFaderTriggerTokens = Object.fromEntries(entries);
+    this.settings = { ...this.settings, playbackFaderTriggerTokens: Object.keys(playbackFaderTriggerTokens).length ? playbackFaderTriggerTokens : undefined };
+    try { await this.persist(); } catch (error) { this.settings = previous; throw error; }
+  }
+
+  async updatePlaybackFaders(playbackFaders: PlaybackFaderResource[]): Promise<PlaybackFaderResource[]> {
+    const previous = cloneSettings(this.settings);
+    const nextIds = new Set(playbackFaders.map((fader) => fader.id));
+    const retainedTokens = Object.fromEntries(Object.entries(this.settings.playbackFaderTriggerTokens ?? {}).filter(([id]) => nextIds.has(id)));
+    this.settings = {
+      ...this.settings,
+      playbackFaders: playbackFaders.map((fader) => ({ ...fader })),
+      playbackFaderTriggerTokens: Object.keys(retainedTokens).length ? retainedTokens : undefined,
+    };
+    try { await this.persist(); } catch (error) { this.settings = previous; throw error; }
+    return playbackFaders.map((fader) => ({ ...fader }));
+  }
+
   async updateCloudflaredSettings(input: {
     token?: string;
     clearToken?: boolean;
@@ -350,6 +458,9 @@ export class SettingsStore {
     virtualSubsectionsCount?: number;
     fixtureSortMode?: 'id' | 'seat' | 'custom';
     fixtureOrder?: string[];
+    fixturePages?: FixturePageResource[];
+    guestControlMode?: 'individual' | 'scalable';
+    artnetInterface?: string;
   }): Promise<PublicSettings> {
     const previous = cloneSettings(this.settings);
     this.settings = {
@@ -368,6 +479,9 @@ export class SettingsStore {
       ...(input.virtualSubsectionsCount === undefined ? {} : { virtualSubsectionsCount: input.virtualSubsectionsCount }),
       ...(input.fixtureSortMode === undefined ? {} : { fixtureSortMode: input.fixtureSortMode }),
       ...(input.fixtureOrder === undefined ? {} : { fixtureOrder: [...input.fixtureOrder] }),
+      ...(input.fixturePages === undefined ? {} : { fixturePages: input.fixturePages.map((page) => ({ ...page, placements: page.placements.map((placement) => ({ ...placement })) })) }),
+      ...(input.guestControlMode === undefined ? {} : { guestControlMode: input.guestControlMode }),
+      ...(input.artnetInterface === undefined ? {} : { artnetInterface: input.artnetInterface }),
     };
     try {
       await this.persist();

@@ -46,13 +46,16 @@ function audioChannelMetrics(channel) {
 }
 
 export class TimecodeConsole {
-  constructor({ api, getScenes, getStacks = () => [], getActiveStackId = () => "main", getProgrammer = () => ({}), getSelectedFixtureIds = () => [], getFixtureGroups = () => [], notify, handleError, desktopBridge = window.webglowDesktop }) {
+  constructor({ api, getScenes, getStacks = () => [], getActiveStackId = () => "main", getProgrammer = () => ({}), getSelectedFixtureIds = () => [], getSelectedPhysicalFixtureIds = () => [], getDynamicGuestTarget = () => null, getHitTargetCapabilities = () => ({ intensity: true, color: true, effects: true }), getFixtureGroups = () => [], notify, handleError, desktopBridge = window.webglowDesktop }) {
     this.api = api;
     this.getScenes = getScenes;
     this.getStacks = getStacks;
     this.getActiveStackId = getActiveStackId;
     this.getProgrammer = getProgrammer;
     this.getSelectedFixtureIds = getSelectedFixtureIds;
+    this.getSelectedPhysicalFixtureIds = getSelectedPhysicalFixtureIds;
+    this.getDynamicGuestTarget = getDynamicGuestTarget;
+    this.getHitTargetCapabilities = getHitTargetCapabilities;
     this.getFixtureGroups = getFixtureGroups;
     this.notify = notify;
     this.handleError = handleError;
@@ -73,6 +76,12 @@ export class TimecodeConsole {
     this.songRecordTimer = null;
     this.songRecordSequenceId = null;
     this.songRecordEndFrame = null;
+    this.apiRecordingMode = null;
+    this.apiRecordingSequenceId = null;
+    this.remoteApiRecording = { active: false, sequenceId: null, eventIds: [] };
+    this.lastRemoteEventSignature = "";
+    this.runtimeRecordingPoll = null;
+    this.ltcRecordingPositionTimer = null;
     this.stackRecording = false;
     this.stackRecordStackId = null;
     this.stackRecordStartedAt = 0;
@@ -93,6 +102,9 @@ export class TimecodeConsole {
     this.chaseSteps = [];
     this.editingChaseId = null;
     this.editingHitId = null;
+    this.hitSourceState = null;
+    this.hitSourceAttributes = null;
+    this.hitTargetModeChanged = false;
     this.editingMacroId = null;
     this.manuallyTriggeredSequenceIds = new Map();
     this.restartAnchor = null;
@@ -161,6 +173,11 @@ export class TimecodeConsole {
     this.renderDiagnostics(true);
     if (this.lockTimer) window.clearInterval(this.lockTimer);
     this.lockTimer = window.setInterval(() => this.checkInputLock(), 250);
+    if (this.runtimeRecordingPoll) window.clearInterval(this.runtimeRecordingPoll);
+    this.runtimeRecordingPoll = window.setInterval(() => { void this.syncApiRecordingState(); }, 750);
+    if (this.ltcRecordingPositionTimer) window.clearInterval(this.ltcRecordingPositionTimer);
+    this.ltcRecordingPositionTimer = window.setInterval(() => { void this.syncLtcRecordingPosition(); }, 120);
+    void this.syncApiRecordingState();
   }
 
   bind() {
@@ -168,7 +185,6 @@ export class TimecodeConsole {
     this.bound = true;
     $("#timecode-sequence-form").addEventListener("submit", (event) => { event.preventDefault(); void this.addSequence(); });
     $("#timecode-sequence-select").addEventListener("change", (event) => this.selectSequence(event.currentTarget.value || null));
-    $("#timecode-sequence-rename").addEventListener("click", () => { void this.renameSequence(); });
     $("#timecode-sequence-duplicate").addEventListener("click", () => { void this.duplicateSequence(); });
     $("#timecode-sequence-list").addEventListener("click", (event) => {
       const button = event.target.closest("[data-sequence-id]");
@@ -211,6 +227,7 @@ export class TimecodeConsole {
     $("#timecode-event-type").addEventListener("change", () => this.updateEventTypeControls());
     $("#timecode-song-record-start").addEventListener("click", () => this.startSongRecording());
     $("#timecode-song-record-stop").addEventListener("click", () => this.stopSongRecording());
+    $("#timecode-live-record").addEventListener("change", () => { void this.handleLiveRecordToggle(); });
     $("#timecode-record-section").addEventListener("click", () => this.startSongSectionRecording());
     $("#cue-stack-record-start").addEventListener("click", () => this.startStackRecording());
     $("#cue-stack-record-stop").addEventListener("click", () => this.stopStackRecording());
@@ -337,8 +354,12 @@ export class TimecodeConsole {
     $("#chase-list").addEventListener("click", (event) => { void this.handleChaseAction(event); });
     $("#hit-form").addEventListener("submit", (event) => { event.preventDefault(); void this.saveHit(); });
     $("#hit-from-cue").addEventListener("change", (event) => this.loadHitFromCue(event.currentTarget.value));
+    $("#hit-use-programmer").addEventListener("click", () => this.loadHitFromProgrammer());
     $("#hit-cancel-edit").addEventListener("click", () => this.resetHitEditor());
-    $("#hit-target-mode").addEventListener("change", () => this.updateHitTargetControls());
+    $("#hit-target-mode").addEventListener("change", () => { if (this.editingHitId) this.hitTargetModeChanged = true; this.updateHitTargetControls(); });
+    $("#hit-include-color").addEventListener("change", () => this.updateHitTargetControls());
+    $("#hit-sweep-in-enabled").addEventListener("change", () => { $("#hit-sweep-in-options").hidden = !$("#hit-sweep-in-enabled").checked; });
+    $("#hit-sweep-out-enabled").addEventListener("change", () => { $("#hit-sweep-out-options").hidden = !$("#hit-sweep-out-enabled").checked; });
     $("#hit-list").addEventListener("click", (event) => { void this.handleHitAction(event); });
     $("#macro-form").addEventListener("submit", (event) => { event.preventDefault(); void this.saveMacro(); });
     $("#macro-use-programmer").addEventListener("click", () => this.loadMacroFromProgrammer());
@@ -609,8 +630,8 @@ export class TimecodeConsole {
     await this.persistProgram("Timeline added.");
   }
 
-  async deleteSequence() {
-    const sequence = this.sequence;
+  async deleteSequence(sequenceId = this.activeSequenceId) {
+    const sequence = this.program.sequences.find((item) => item.id === sequenceId);
     if (!sequence) return;
     if (!window.confirm(`Delete the “${sequence.name}” timeline and its show placements?`)) return;
     if (this.songRecordSequenceId === sequence.id) this.stopSongRecording(true, false);
@@ -620,13 +641,24 @@ export class TimecodeConsole {
     await this.persistProgram("Timeline deleted.");
   }
 
-  async renameSequence() {
-    const sequence = this.sequence;
-    const name = $("#timecode-sequence-rename-name").value.trim();
-    if (!sequence) return;
-    if (!name) { this.notify("Enter a name for this song timeline.", "error"); return; }
-    sequence.name = name;
-    await this.persistProgram("Timeline renamed.");
+  async deleteResource(kind, id) {
+    if (kind === "sequence") return this.deleteSequence(id);
+  }
+
+  async renameResource(kind, id) {
+    const collection = kind === "sequence" ? this.program.sequences
+      : kind === "chase" ? this.program.chases
+        : kind === "hit" ? this.program.hits
+          : kind === "macro" ? this.program.macros
+            : [];
+    const resource = collection.find((item) => item.id === id);
+    if (!resource) return;
+    const label = kind === "sequence" ? "song timeline" : kind;
+    const name = window.prompt(`Rename ${label}`, resource.name)?.trim();
+    if (!name || name === resource.name) return;
+    resource.name = name;
+    if (kind !== "sequence") resource.updatedAt = new Date().toISOString();
+    await this.persistProgram(`${label[0].toUpperCase()}${label.slice(1)} renamed.`);
   }
 
   async saveShowStacks() {
@@ -820,7 +852,112 @@ export class TimecodeConsole {
 
   canRecordLiveCue() {
     const sequence = this.sequence;
-    return Boolean(sequence && ((this.songRecording && sequence.id === this.songRecordSequenceId) || (this.playbackMode === "ltc" && this.locked)));
+    return Boolean(sequence && (
+      (this.songRecording && sequence.id === this.songRecordSequenceId) ||
+      (this.playbackMode === "ltc" && this.locked) ||
+      (this.remoteApiRecording?.active && this.remoteApiRecording.sequenceId === sequence.id)
+    ));
+  }
+
+  async startApiTimelineRecording(clockMode, sequenceId, startFrame = 0, endFrame = null) {
+    this.apiRecordingMode = clockMode;
+    this.apiRecordingSequenceId = sequenceId;
+    try {
+      const body = { sequenceId, clockMode, startFrame: Math.max(0, Number(startFrame) || 0), ...(endFrame === null ? {} : { endFrame }) };
+      const response = await this.api("/timecode/recording/start", { method: "POST", body });
+      this.remoteApiRecording = response.recording || this.remoteApiRecording;
+      this.lastRemoteEventSignature = "";
+      this.updateDisplays();
+    } catch (error) {
+      this.apiRecordingMode = null;
+      this.apiRecordingSequenceId = null;
+      this.handleError(error);
+    }
+  }
+
+  async stopApiTimelineRecording() {
+    try {
+      const response = await this.api("/timecode/recording/stop", { method: "POST", body: {} });
+      this.remoteApiRecording = response.recording || this.remoteApiRecording;
+      await this.mergeRemoteRecordingEvents(this.remoteApiRecording);
+    } catch (error) { this.handleError(error); }
+    this.apiRecordingMode = null;
+    this.apiRecordingSequenceId = null;
+    this.updateDisplays();
+  }
+
+  async mergeRemoteRecordingEvents(recording) {
+    if (!recording?.sequenceId || !Array.isArray(recording.eventIds) || !recording.eventIds.length) return;
+    const eventIds = new Set(recording.eventIds);
+    const response = await this.api("/timecode/program");
+    const remoteSequence = (response.program?.sequences || []).find((sequence) => sequence.id === recording.sequenceId);
+    const localSequence = (this.program.sequences || []).find((sequence) => sequence.id === recording.sequenceId);
+    if (!remoteSequence || !localSequence) return;
+    const known = new Set(localSequence.events.map((event) => event.id));
+    const appended = remoteSequence.events.filter((event) => eventIds.has(event.id) && !known.has(event.id));
+    if (!appended.length) return;
+    localSequence.events.push(...structuredClone(appended));
+    localSequence.events.sort((left, right) => this.eventFrame(left) - this.eventFrame(right));
+    if (this.activeSequenceId === localSequence.id) {
+      this.renderSequenceEvents();
+      this.renderSequenceOptions();
+    }
+  }
+
+  async syncApiRecordingState() {
+    if (!this.core) return;
+    try {
+      const response = await this.api("/timecode/recording/state");
+      const recording = response.recording || { active: false, sequenceId: null, eventIds: [] };
+      this.remoteApiRecording = recording;
+      if (recording.active && recording.sequenceId === this.sequence?.id) $("#timecode-live-record").checked = true;
+      else if (!recording.active && !this.songRecording && !this.apiRecordingMode) $("#timecode-live-record").checked = false;
+      const signature = (recording.eventIds || []).join("|");
+      if (signature && signature !== this.lastRemoteEventSignature) {
+        this.lastRemoteEventSignature = signature;
+        await this.mergeRemoteRecordingEvents(recording);
+      }
+      this.updateDisplays();
+    } catch {}
+  }
+
+  async syncLtcRecordingPosition() {
+    const recording = this.remoteApiRecording;
+    if (!recording?.active || recording.clockMode !== "ltc" || this.playbackMode !== "ltc" || !this.locked || recording.sequenceId !== this.sequence?.id) return;
+    if (this.sequence.sourceStartFrame === undefined) return;
+    const position = this.getLiveRecordPosition();
+    if (!position) return;
+    try {
+      const response = await this.api("/timecode/recording/position", { method: "POST", body: { frame: position.frame } });
+      this.remoteApiRecording = response.recording || recording;
+    } catch {}
+  }
+
+  async handleLiveRecordToggle() {
+    const checkbox = $("#timecode-live-record");
+    if (!checkbox.checked) {
+      if (this.remoteApiRecording?.active || this.apiRecordingMode) await this.stopApiTimelineRecording();
+      return;
+    }
+    const sequence = this.sequence;
+    if (!sequence || !this.canRecordLiveCue()) {
+      checkbox.checked = false;
+      return;
+    }
+    if (this.songRecording) {
+      await this.startApiTimelineRecording("internal", sequence.id, this.songRecordFrame, this.songRecordEndFrame);
+      return;
+    }
+    if (this.playbackMode === "ltc" && this.locked) {
+      if (sequence.sourceStartFrame === undefined) {
+        sequence.sourceStartFrame = this.currentFrame;
+        await this.persistProgram("Song zero set to the current LTC frame for realtime recording.");
+      }
+      const position = this.getLiveRecordPosition();
+      await this.startApiTimelineRecording("ltc", sequence.id, position?.frame ?? 0);
+      return;
+    }
+    checkbox.checked = false;
   }
 
   shouldRecordLiveCue() {
@@ -839,6 +976,9 @@ export class TimecodeConsole {
       if (this.songRecordEndFrame !== null && elapsedFrame >= this.songRecordEndFrame) return null;
       return { frame: this.songRecordFrame, timeMs: this.frameToMilliseconds(this.songRecordFrame) };
     }
+    if (this.remoteApiRecording?.active && this.remoteApiRecording.sequenceId === sequence.id && this.remoteApiRecording.clockMode === "internal" && !(this.playbackMode === "ltc" && this.locked)) {
+      return { frame: Number(this.remoteApiRecording.frame) || 0, timeMs: Number(this.remoteApiRecording.timeMs) || 0 };
+    }
     const sourceStartFrame = sequence.sourceStartFrame ?? this.currentFrame;
     const frame = this.wrapFrame(this.currentFrame - sourceStartFrame);
     return { frame, timeMs: this.frameToMilliseconds(frame), sourceStartFrame };
@@ -854,6 +994,7 @@ export class TimecodeConsole {
     this.songRecordEndFrame = endFrame === null ? null : Math.max(this.songRecordFrame, Number(endFrame) || this.songRecordFrame);
     this.songRecordStartedAt = performance.now() - this.frameToMilliseconds(this.songRecordFrame);
     $("#timecode-live-record").checked = true;
+    void this.startApiTimelineRecording("internal", sequence.id, this.songRecordFrame, this.songRecordEndFrame);
     const fps = this.core.getRateInfo(this.program.frameRate).actual;
     this.songRecordTimer = window.setInterval(() => {
       const elapsedFrame = Math.max(0, ((performance.now() - this.songRecordStartedAt) / 1000) * fps);
@@ -904,6 +1045,7 @@ export class TimecodeConsole {
     this.songRecordTimer = null;
     this.songRecording = false;
     this.songRecordEndFrame = null;
+    if (wasRecording && this.apiRecordingMode === "internal") void this.stopApiTimelineRecording();
     void this.flushRecordedEvents();
     if (resetPosition) {
       this.songRecordFrame = 0;
@@ -1666,7 +1808,6 @@ export class TimecodeConsole {
     set("#permission-secure-status", secure ? "Available" : "Blocked · use HTTPS or localhost", secure ? "success" : "error");
     set("#permission-fullscreen-status", document.documentElement.requestFullscreen ? "Supported · user action required" : "Not supported by this browser", document.documentElement.requestFullscreen ? "success" : "");
     set("#permission-wake-status", "wakeLock" in navigator ? "Automatic request on displays" : "Automatic best-effort fallback on displays", "");
-    set("#permission-network-status", navigator.onLine ? "Portal connected · local network/firewall may still restrict fixtures" : "Browser is offline", navigator.onLine ? "success" : "error");
     const count = this.inputDevices.length;
     const hiddenInputs = this.hiddenInputDeviceCount;
     const inputSummary = count === 0
@@ -2055,6 +2196,10 @@ export class TimecodeConsole {
       $("#timecode-incoming-clock").textContent = "--:--:--:--";
       this.lastEvaluatedFrame = null;
       this.updateDisplays();
+      if (this.apiRecordingMode === "ltc") {
+        $("#timecode-live-record").checked = false;
+        void this.stopApiTimelineRecording();
+      }
       this.renderDiagnostics(true);
       if (!this.timecodeLossHandled && this.playbackMode === "ltc") {
         this.timecodeLossHandled = true;
@@ -2356,16 +2501,15 @@ export class TimecodeConsole {
     $("#timecode-save-template").disabled = !this.sequence;
     $("#timecode-load-template").disabled = !templates.length;
     $("#timecode-export-show").disabled = !this.sequence;
-    const renameInput = $("#timecode-sequence-rename-name");
-    renameInput.value = this.sequence?.name || "";
-    renameInput.disabled = !this.sequence;
-    $("#timecode-sequence-rename").disabled = !this.sequence;
     $("#timecode-sequence-duplicate").disabled = !this.sequence;
     const list = $("#timecode-sequence-list");
     list.replaceChildren();
     this.program.sequences.forEach((sequence) => {
       const card = button("", "timecode-sequence-card" + (sequence.id === activeId ? " selected" : ""));
       card.dataset.sequenceId = sequence.id;
+      card.dataset.contextResource = "sequence";
+      card.dataset.resourceId = sequence.id;
+      card.title = "Right-click to rename or delete this timeline";
       card.setAttribute("aria-pressed", String(sequence.id === activeId));
       const cueCount = sequence.events.length;
       card.append(element("strong", "", sequence.name), element("span", "", cueCount + (cueCount === 1 ? " cue" : " cues")));
@@ -2404,6 +2548,9 @@ export class TimecodeConsole {
       const placements = this.program.segments.filter((segment) => segment.sequenceId === sequence.id).length;
       const card = button("", "timecode-sequence-card" + (sequence.id === selectedId ? " selected" : ""));
       card.dataset.sequenceId = sequence.id;
+      card.dataset.contextResource = "sequence";
+      card.dataset.resourceId = sequence.id;
+      card.title = "Right-click to rename or delete this timeline";
       card.setAttribute("aria-pressed", String(sequence.id === selectedId));
       card.draggable = true;
       card.addEventListener("dragstart", (event) => {
@@ -2520,6 +2667,21 @@ export class TimecodeConsole {
   updateHitTargetControls() {
     const mode = $("#hit-target-mode").value;
     $("#hit-from-cue").disabled = mode !== "cue" && !$("#hit-from-cue").value;
+    const capabilities = mode === "selected" && this.editingHitId
+      ? this.getHitTargetCapabilities("hit", this.editingHitId) || {}
+      : this.getHitTargetCapabilities(mode, $("#hit-from-cue").value) || {};
+    const includeColor = $("#hit-include-color");
+    if (!capabilities.color) includeColor.checked = false;
+    includeColor.closest("label").hidden = !capabilities.color;
+    $("#hit-color-field").hidden = !capabilities.color || !includeColor.checked;
+    $("#hit-effect-fields").hidden = !capabilities.effects;
+    const hasColorLook = capabilities.color && includeColor.checked;
+    let selectedPatternUnavailable = false;
+    document.querySelectorAll("#hit-pattern [data-requires-color]").forEach((option) => {
+      option.disabled = !hasColorLook;
+      if (option.selected && option.disabled) selectedPatternUnavailable = true;
+    });
+    if (selectedPatternUnavailable) $("#hit-pattern").value = "solid";
   }
 
   makeChaseStep(programmer = this.getProgrammer()) {
@@ -2694,6 +2856,9 @@ export class TimecodeConsole {
     root.replaceChildren();
     (this.program.chases || []).forEach((chase) => {
       const row = element("article", "effect-list-row");
+      row.dataset.contextResource = "chase";
+      row.dataset.resourceId = chase.id;
+      row.title = "Right-click to show API calls, rename, or delete this chase";
       row.draggable = true;
       row.addEventListener("dragstart", (event) => {
         if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
@@ -2709,9 +2874,18 @@ export class TimecodeConsole {
         const control = button(label, action === "delete" ? "console-button danger-button" : "console-button subtle-button");
         control.dataset.chaseId = chase.id;
         control.dataset.chaseAction = action;
+        if (action === "delete") { control.hidden = true; control.dataset.contextDelete = "true"; }
         controls.append(control);
       });
-      const apiControl = window.webglowApiCallControl?.("Chase · " + chase.name, "POST", "/chases/" + encodeURIComponent(chase.id) + "/control", { action: "go" });
+      const chaseControlPath = "/chases/" + encodeURIComponent(chase.id) + "/control";
+      const apiControl = window.webglowApiCallControl?.("Chase · " + chase.name, "POST", chaseControlPath, { action: "go" }, [
+        { label: "Pause", method: "POST", path: chaseControlPath, body: { action: "pause" } },
+        { label: "Stop", method: "POST", path: chaseControlPath, body: { action: "stop" } },
+        { label: "Reverse", method: "POST", path: chaseControlPath, body: { action: "reverse" } },
+        { label: "Previous step", method: "POST", path: chaseControlPath, body: { action: "previous" } },
+        { label: "Next step", method: "POST", path: chaseControlPath, body: { action: "next" } },
+        { label: "Release fixtures", method: "POST", path: chaseControlPath, body: { action: "release" } },
+      ]);
       if (apiControl) controls.append(apiControl);
       row.append(details, controls);
       root.append(row);
@@ -2747,51 +2921,123 @@ export class TimecodeConsole {
   }
 
   loadHitFromCue(cueId) {
+    if (!cueId) {
+      this.loadHitFromProgrammer();
+      return;
+    }
     const cue = this.getScenes().find((scene) => scene.id === cueId);
     if (!cue) return;
+    this.hitSourceAttributes = null;
+    this.captureHitSourceState(cue.state || {});
     $("#hit-target-mode").value = "cue";
-    $("#hit-color").value = cue.state.color || "#FFFFFF";
-    $("#hit-brightness").value = String(cue.state.brightness ?? 100);
-    $("#hit-pattern").value = cue.state.pattern || "solid";
-    $("#hit-speed").value = String(cue.state.speed ?? 50);
-    $("#hit-fade").value = String(cue.state.fadeMs ?? 0);
+    this.fillHitLookControls(this.hitSourceState, Object.prototype.hasOwnProperty.call(cue.state || {}, "color") || Array.isArray(cue.state?.colors));
+    this.updateHitTargetControls();
+  }
+
+  captureHitSourceState(source = {}) {
+    const fields = ["on", "brightness", "color", "colors", "colorTransition", "colorTransitions", "colorStepMs", "pattern", "speed", "mediaUrl", "mediaKind", "mediaOpacity", "layers"];
+    this.hitSourceState = Object.fromEntries(fields
+      .filter((field) => Object.prototype.hasOwnProperty.call(source, field))
+      .map((field) => [field, structuredClone(source[field])]));
+  }
+
+  fillHitLookControls(source = {}, includeColor = false) {
+    $("#hit-color").value = source.color || "#FFFFFF";
+    $("#hit-brightness").value = String(source.brightness ?? 100);
+    $("#hit-pattern").value = source.pattern || "solid";
+    $("#hit-speed").value = String(source.speed ?? 50);
+    $("#hit-include-color").checked = includeColor;
+    this.updateHitTargetControls();
+  }
+
+  loadHitFromProgrammer() {
+    $("#hit-from-cue").value = "";
+    if ($("#hit-target-mode").value === "cue") $("#hit-target-mode").value = "selected";
+    const programmer = this.getProgrammer() || {};
+    this.hitSourceAttributes = Array.isArray(programmer.attributes) ? [...programmer.attributes] : [];
+    this.captureHitSourceState(programmer);
+    const colorWasProgrammed = this.hitSourceAttributes.includes("colour") || (typeof programmer.color === "string" && programmer.color.toUpperCase() !== "#FFFFFF");
+    this.fillHitLookControls(this.hitSourceState, colorWasProgrammed);
     this.updateHitTargetControls();
   }
 
   async saveHit() {
     const targetMode = $("#hit-target-mode").value;
-    const sourceCue = this.getScenes().find((cue) => cue.id === $("#hit-from-cue").value);
+    const selectedSourceCue = this.getScenes().find((cue) => cue.id === $("#hit-from-cue").value);
+    const sourceCue = targetMode === "cue" ? selectedSourceCue : null;
     const selected = this.getSelectedFixtureIds();
+    const editingHit = this.editingHitId ? (this.program.hits || []).find((hit) => hit.id === this.editingHitId) : null;
     let ids;
-    if (targetMode === "all") ids = "all";
+    let guestTarget;
+    if (editingHit && !this.hitTargetModeChanged) {
+      ids = structuredClone(editingHit.ids);
+      guestTarget = editingHit.guestTarget;
+    } else if (targetMode === "all") ids = "all";
+    else if (targetMode === "fixtures") ids = "fixtures";
     else if (targetMode === "guests") ids = "guests";
+    else if (targetMode === "selected-guests") {
+      ids = this.getSelectedPhysicalFixtureIds();
+      guestTarget = "all";
+    }
     else if (targetMode === "cue") {
       if (!sourceCue) { this.notify("Choose a source cue for the hit targets.", "error"); return; }
       ids = sourceCue.ids;
     } else {
-      if (!selected.length) { this.notify("Select fixtures in Program before saving a selected-fixture hit.", "error"); return; }
-      ids = selected;
+      const dynamicGuests = this.getDynamicGuestTarget();
+      if (dynamicGuests) {
+        const dynamicIds = new Set(dynamicGuests.guestIds || []);
+        ids = selected.filter((id) => !dynamicIds.has(id));
+        guestTarget = dynamicGuests.guestTarget;
+      } else if (selected.length) ids = selected;
+      else if (Array.isArray(editingHit?.ids)) {
+        ids = [...editingHit.ids];
+        guestTarget = editingHit.guestTarget;
+      } else { this.notify("Select fixtures or a scalable phone group in Program before saving a selected-fixture hit.", "error"); return; }
     }
-    const programmer = this.getProgrammer() || {};
-    const state = {
-      on: true,
-      brightness: Math.max(0, Math.min(100, Number($("#hit-brightness").value) || 0)),
-      color: $("#hit-color").value,
-      pattern: $("#hit-pattern").value,
-      speed: Math.max(0, Math.min(100, Number($("#hit-speed").value) || 0)),
-      fadeMs: Math.max(0, Math.min(60_000, Number($("#hit-fade").value) || 0)),
-      ...(programmer.colors ? { colors: programmer.colors } : {}),
-    };
+    const capabilities = editingHit && !this.hitTargetModeChanged
+      ? this.getHitTargetCapabilities("hit", editingHit.id) || {}
+      : this.getHitTargetCapabilities(targetMode, sourceCue?.id) || {};
+    const programmer = this.hitSourceState || this.getProgrammer() || {};
+    const explicitlyProgrammedColor = !this.hitSourceState && (programmer.attributes?.includes("colour") || (typeof programmer.color === "string" && programmer.color.toUpperCase() !== "#FFFFFF"));
+    const includeColor = ($("#hit-include-color").checked || explicitlyProgrammedColor) && capabilities.color === true;
+    const stateFields = [
+      ...(includeColor ? ["colors", "colorTransition", "colorTransitions", "colorStepMs"] : []),
+      ...(capabilities.effects ? ["mediaUrl", "mediaKind", "mediaOpacity", "layers"] : []),
+    ];
+    const state = Object.fromEntries(stateFields
+      .filter((field) => Object.prototype.hasOwnProperty.call(programmer, field))
+      .map((field) => [field, structuredClone(programmer[field])]));
+    state.on = true;
+    state.fadeMs = Math.max(0, Math.min(60_000, Number($("#hit-fade").value) || 0));
+    if (capabilities.intensity !== false) state.brightness = Math.max(0, Math.min(100, Number($("#hit-brightness").value) || 0));
+    if (includeColor) state.color = explicitlyProgrammedColor && !$("#hit-include-color").checked ? programmer.color : $("#hit-color").value;
+    if (capabilities.effects) {
+      const chosenPattern = $("#hit-pattern").value;
+      const needsColor = $("#hit-pattern").selectedOptions[0]?.dataset.requiresColor === "true";
+      state.pattern = needsColor && !includeColor ? "solid" : chosenPattern;
+      state.speed = Math.max(0, Math.min(100, Number($("#hit-speed").value) || 0));
+    }
+    const sweepInMs = Math.max(0, Math.min(60_000, Number($("#hit-sweep-in-ms").value) || 0));
+    const sweepOutMs = Math.max(0, Math.min(60_000, Number($("#hit-sweep-out-ms").value) || 0));
     const body = {
       name: $("#hit-name").value.trim(),
-      ...(sourceCue ? { sourceCueId: sourceCue.id } : {}),
-      ...(sourceCue?.stackId ? { stackId: sourceCue.stackId } : {}),
+      ...(targetMode === "cue" && sourceCue ? { sourceCueId: sourceCue.id, stackId: sourceCue.stackId } : editingHit && this.hitTargetModeChanged ? { sourceCueId: null, stackId: null } : {}),
       ids,
+      ...(guestTarget === undefined ? {} : { guestTarget }),
+      ...(editingHit && this.hitTargetModeChanged ? { guestTarget: guestTarget ?? null } : {}),
+      colorEnabled: includeColor,
       state,
       durationMs: Math.max(1, Math.min(300_000, Number($("#hit-duration").value) || 1)),
+      ...(this.editingHitId
+        ? { sweepInMs: $("#hit-sweep-in-enabled").checked ? sweepInMs : null, sweepInDirection: $("#hit-sweep-in-enabled").checked ? $("#hit-sweep-in-direction").value : null }
+        : $("#hit-sweep-in-enabled").checked ? { sweepInMs, sweepInDirection: $("#hit-sweep-in-direction").value } : {}),
+      ...(this.editingHitId
+        ? { sweepOutMs: $("#hit-sweep-out-enabled").checked ? sweepOutMs : null, sweepOutDirection: $("#hit-sweep-out-enabled").checked ? $("#hit-sweep-out-direction").value : null }
+        : $("#hit-sweep-out-enabled").checked ? { sweepOutMs, sweepOutDirection: $("#hit-sweep-out-direction").value } : {}),
       retriggerPolicy: $("#hit-policy").value,
-      ...(($("#hit-shortcut").value.trim()) ? { shortcut: $("#hit-shortcut").value.trim() } : {}),
+      ...(($("#hit-shortcut").value.trim()) ? { shortcut: $("#hit-shortcut").value.trim() } : this.editingHitId ? { shortcut: null } : {}),
       notes: $("#hit-notes").value.trim(),
+      ...(editingHit && this.hitTargetModeChanged ? { excludedIds: [] } : {}),
     };
     try {
       let hit;
@@ -2811,8 +3057,111 @@ export class TimecodeConsole {
     } catch (error) { this.handleError(error); }
   }
 
+  async duplicateHit(hitId) {
+    const hit = (this.program.hits || []).find((item) => item.id === hitId);
+    if (!hit) return;
+    const { id: _id, updatedAt: _updatedAt, ...copy } = structuredClone(hit);
+    try {
+      const result = await this.api("/hits", { method: "POST", body: { ...copy, id: crypto.randomUUID(), name: `${hit.name} copy` } });
+      this.program.hits = [...(this.program.hits || []), result.hit];
+      this.renderChaseHitEditors();
+      this.renderCueOptions();
+      this.notify(`Hit “${result.hit.name}” duplicated.`, "success");
+    } catch (error) { this.handleError(error); }
+  }
+
+  async updateHitFromProgrammer(hitId, mode = "merge") {
+    const hit = (this.program.hits || []).find((item) => item.id === hitId);
+    if (!hit) return;
+    const selected = this.getSelectedFixtureIds();
+    if (mode === "remove") {
+      if (!selected.length) { this.notify("Select fixtures or joined phones to remove from this hit.", "error"); return; }
+      const selectedIds = new Set(selected);
+      const existingExcluded = new Set(hit.excludedIds || []);
+      let ids = hit.ids;
+      let excludedIds = [...existingExcluded];
+      if (typeof hit.ids === "string" || hit.guestTarget) {
+        for (const id of selected) existingExcluded.add(id);
+        excludedIds = [...existingExcluded];
+        if (Array.isArray(hit.ids)) ids = hit.ids.filter((id) => !selectedIds.has(id));
+      } else if (Array.isArray(hit.ids)) {
+        ids = hit.ids.filter((id) => !selectedIds.has(id));
+      }
+      const dynamicTarget = typeof hit.ids === "string" || Boolean(hit.guestTarget);
+      const removed = dynamicTarget
+        ? selected.filter((id) => !hit.excludedIds?.includes(id)).length
+        : Array.isArray(hit.ids) ? hit.ids.filter((id) => selectedIds.has(id)).length : 0;
+      if (!removed && !dynamicTarget) {
+        this.notify(`None of the selected fixtures or phones belong to “${hit.name}”.`, "error");
+        return;
+      }
+      if (!Array.isArray(ids) || ids.length || hit.guestTarget) {
+        try {
+          const result = await this.api(`/hits/${encodeURIComponent(hitId)}`, { method: "PATCH", body: { ids, excludedIds } });
+          this.program.hits = (this.program.hits || []).map((item) => item.id === hitId ? result.hit : item);
+          this.renderChaseHitEditors();
+          this.notify(`Removed selected fixture/phone target${removed === 1 ? "" : "s"} from “${hit.name}”.`, "success");
+        } catch (error) { this.handleError(error); }
+      } else {
+        this.notify("A hit must keep at least one target. Add another target before removing its final fixture.", "error");
+      }
+      return;
+    }
+
+    const programmer = this.getProgrammer() || {};
+    const capabilities = this.getHitTargetCapabilities("selected") || {};
+    const attributes = Array.isArray(programmer.attributes) ? programmer.attributes : [];
+    const state = { on: true, fadeMs: hit.state.fadeMs ?? 0 };
+    if (attributes.includes("intensity") && capabilities.intensity !== false) state.brightness = Number(programmer.brightness ?? 100);
+    if (attributes.includes("colour") && capabilities.color !== false) {
+      state.color = programmer.color || "#FFFFFF";
+      if (Array.isArray(programmer.colors) && programmer.colors.length >= 2) state.colors = structuredClone(programmer.colors);
+      if (programmer.colorTransition) state.colorTransition = programmer.colorTransition;
+      if (Array.isArray(programmer.colorTransitions) && programmer.colorTransitions.length >= 2) state.colorTransitions = structuredClone(programmer.colorTransitions);
+      if (Number.isFinite(programmer.colorStepMs)) state.colorStepMs = programmer.colorStepMs;
+    }
+    if (attributes.includes("effect") && capabilities.effects !== false) {
+      state.pattern = programmer.pattern || "solid";
+      state.speed = Number(programmer.speed ?? 50);
+      if (state.pattern === "multi-chase" || state.pattern === "color-chase") {
+        state.colors = structuredClone(programmer.colors || []);
+        state.colorTransitions = structuredClone(programmer.colorTransitions || []);
+        state.colorStepMs = Number(programmer.colorStepMs ?? 750);
+      }
+      state.layers = structuredClone(programmer.layers || []);
+      if (programmer.mediaTouched) {
+        state.mediaUrl = programmer.mediaUrl || null;
+        state.mediaKind = programmer.mediaKind || null;
+        state.mediaOpacity = Number(programmer.mediaOpacity ?? 100);
+      }
+    }
+    const writtenAttributes = ["intensity", "colour", "effect"].filter((attribute) => attributes.includes(attribute) && (
+      attribute === "intensity" ? capabilities.intensity !== false : attribute === "colour" ? capabilities.color !== false : capabilities.effects !== false
+    ));
+    if (!writtenAttributes.length) {
+      this.notify("Select a supported programmer attribute before updating this hit.", "error");
+      return;
+    }
+    try {
+      const body = {
+        state,
+        stateMode: mode === "replace" ? "replace" : "merge",
+        ...(mode === "replace" || writtenAttributes.includes("colour") ? { colorEnabled: writtenAttributes.includes("colour") } : {}),
+      };
+      const result = await this.api(`/hits/${encodeURIComponent(hitId)}`, { method: "PATCH", body });
+      this.program.hits = (this.program.hits || []).map((item) => item.id === hitId ? result.hit : item);
+      this.renderChaseHitEditors();
+      this.notify(mode === "replace"
+        ? `Hit “${hit.name}” overwritten with the selected programmer attributes.`
+        : `Hit “${hit.name}” updated by merging selected programmer attributes.`, "success");
+    } catch (error) { this.handleError(error); }
+  }
+
   resetHitEditor() {
     this.editingHitId = null;
+    this.hitSourceState = null;
+    this.hitSourceAttributes = null;
+    this.hitTargetModeChanged = false;
     $("#hit-id").value = "";
     $("#hit-name").value = "";
     $("#hit-from-cue").value = "";
@@ -2821,9 +3170,18 @@ export class TimecodeConsole {
     $("#hit-policy").value = "restart";
     $("#hit-shortcut").value = "";
     $("#hit-color").value = "#FFFFFF";
+    $("#hit-include-color").checked = false;
     $("#hit-brightness").value = "100";
     $("#hit-pattern").value = "solid";
     $("#hit-speed").value = "80";
+    $("#hit-sweep-in-enabled").checked = false;
+    $("#hit-sweep-in-options").hidden = true;
+    $("#hit-sweep-in-ms").value = "600";
+    $("#hit-sweep-in-direction").value = "forward";
+    $("#hit-sweep-out-enabled").checked = false;
+    $("#hit-sweep-out-options").hidden = true;
+    $("#hit-sweep-out-ms").value = "400";
+    $("#hit-sweep-out-direction").value = "reverse";
     $("#hit-fade").value = "0";
     $("#hit-notes").value = "";
     $("#hit-cancel-edit").hidden = true;
@@ -2832,17 +3190,32 @@ export class TimecodeConsole {
 
   editHit(hit) {
     this.editingHitId = hit.id;
+    this.hitTargetModeChanged = false;
+    this.hitSourceAttributes = null;
+    this.captureHitSourceState(hit.state || {});
+    const sourceCue = this.getScenes().find((scene) => scene.id === hit.sourceCueId);
+    const cueTargetsMatch = sourceCue && (hit.ids === sourceCue.ids ||
+      (Array.isArray(hit.ids) && Array.isArray(sourceCue.ids) && hit.ids.length === sourceCue.ids.length && hit.ids.every((id) => sourceCue.ids.includes(id))));
     $("#hit-id").value = hit.id;
     $("#hit-name").value = hit.name;
     $("#hit-from-cue").value = hit.sourceCueId || "";
-    $("#hit-target-mode").value = hit.ids === "all" ? "all" : hit.ids === "guests" ? "guests" : hit.sourceCueId ? "cue" : "selected";
+    $("#hit-target-mode").value = hit.ids === "all" ? "all" : hit.ids === "fixtures" ? "fixtures" : hit.ids === "guests" ? "guests" : hit.guestTarget === "all" ? "selected-guests" : hit.sourceCueId && cueTargetsMatch ? "cue" : "selected";
     $("#hit-duration").value = String(hit.durationMs);
     $("#hit-policy").value = hit.retriggerPolicy;
     $("#hit-shortcut").value = hit.shortcut || "";
     $("#hit-color").value = hit.state.color || "#FFFFFF";
+    $("#hit-include-color").checked = Boolean(hit.state.color || (Array.isArray(hit.state.colors) && hit.state.colors.length));
     $("#hit-brightness").value = String(hit.state.brightness ?? 100);
     $("#hit-pattern").value = hit.state.pattern || "solid";
     $("#hit-speed").value = String(hit.state.speed ?? 50);
+    $("#hit-sweep-in-enabled").checked = (hit.sweepInMs ?? 0) > 0;
+    $("#hit-sweep-in-options").hidden = !$("#hit-sweep-in-enabled").checked;
+    $("#hit-sweep-in-ms").value = String(hit.sweepInMs ?? 600);
+    $("#hit-sweep-in-direction").value = hit.sweepInDirection || "forward";
+    $("#hit-sweep-out-enabled").checked = (hit.sweepOutMs ?? 0) > 0;
+    $("#hit-sweep-out-options").hidden = !$("#hit-sweep-out-enabled").checked;
+    $("#hit-sweep-out-ms").value = String(hit.sweepOutMs ?? 400);
+    $("#hit-sweep-out-direction").value = hit.sweepOutDirection || "reverse";
     $("#hit-fade").value = String(hit.state.fadeMs ?? 0);
     $("#hit-notes").value = hit.notes || "";
     $("#hit-cancel-edit").hidden = false;
@@ -2854,6 +3227,9 @@ export class TimecodeConsole {
     root.replaceChildren();
     (this.program.hits || []).forEach((hit) => {
       const row = element("article", "effect-list-row");
+      row.dataset.contextResource = "hit";
+      row.dataset.resourceId = hit.id;
+      row.title = "Right-click to show API calls, set a FreeShow trigger key, rename, or delete this HIT";
       row.draggable = true;
       row.addEventListener("dragstart", (event) => {
         if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
@@ -2862,17 +3238,26 @@ export class TimecodeConsole {
         if (event.dataTransfer) event.dataTransfer.effectAllowed = "copy";
       });
       const details = element("div", "effect-list-details");
-      details.append(element("strong", "", hit.name), element("span", "", `${hit.durationMs} ms · ${hit.retriggerPolicy}${hit.shortcut ? ` · ${hit.shortcut}` : ""}`));
+      const sweepSummary = [hit.sweepInMs ? `${hit.sweepInMs} ms in · ${hit.sweepInDirection || "forward"}` : "", hit.sweepOutMs ? `${hit.sweepOutMs} ms out · ${hit.sweepOutDirection || "reverse"}` : ""].filter(Boolean).join(" · ");
+      const targetParts = [];
+      if (hit.ids === "all") targetParts.push("all fixtures + joined phones · dynamic + re-scaled");
+      else if (hit.ids === "fixtures") targetParts.push("all fixtures · dynamic");
+      else if (hit.ids === "guests") targetParts.push("all joined phones · dynamic + re-scaled");
+      else if (hit.ids.length) targetParts.push(`${hit.ids.length} fixed fixture${hit.ids.length === 1 ? "" : "s"}`);
+      if (hit.guestTarget === "all") targetParts.push("joined phones · all · dynamic + re-scaled");
+      else if (hit.guestTarget?.section) targetParts.push(`joined phones · ${hit.guestTarget.section} · dynamic + re-scaled`);
+      if (hit.excludedIds?.length) targetParts.push(`${hit.excludedIds.length} excluded`);
+      const targetSummary = targetParts.join(" + ") || "No targets";
+      details.append(element("strong", "", hit.name), element("span", "", `${targetSummary} · ${hit.durationMs} ms hold${sweepSummary ? ` · ${sweepSummary}` : ""} · ${hit.state.fadeMs ?? 0} ms fade-out · ${hit.retriggerPolicy}${hit.shortcut ? ` · ${hit.shortcut}` : ""}`));
       if (hit.notes) details.append(element("small", "", hit.notes));
       const controls = element("div", "effect-list-controls");
-      [["trigger", "Executor / Go"], ["edit", "Edit"], ["delete", "Delete"]].forEach(([action, label]) => {
+      [["trigger", "GO"], ["update", "Update"], ["edit", "Edit"], ["duplicate", "Duplicate"], ["delete", "Delete"]].forEach(([action, label]) => {
         const control = button(label, action === "delete" ? "console-button danger-button" : action === "trigger" ? "console-button go-button" : "console-button subtle-button");
         control.dataset.hitId = hit.id;
         control.dataset.hitAction = action;
+        if (action === "delete") { control.hidden = true; control.dataset.contextDelete = "true"; }
         controls.append(control);
       });
-      const apiControl = window.webglowApiCallControl?.("Hit · " + hit.name, "POST", "/hits/" + encodeURIComponent(hit.id) + "/trigger");
-      if (apiControl) controls.append(apiControl);
       row.append(details, controls);
       root.append(row);
     });
@@ -2886,6 +3271,11 @@ export class TimecodeConsole {
     const hit = (this.program.hits || []).find((item) => item.id === hitId);
     if (!hit) return;
     if (action === "edit") { this.editHit(hit); return; }
+    if (action === "update") {
+      window.webglowOpenHitUpdateDialog?.(hit);
+      return;
+    }
+    if (action === "duplicate") { await this.duplicateHit(hitId); return; }
     if (action === "delete") {
       if (!window.confirm(`Delete hit “${hit.name}” and remove its timeline references?`)) return;
       try {
@@ -2899,9 +3289,10 @@ export class TimecodeConsole {
     }
     const recordPosition = this.shouldRecordLiveCue() ? this.getLiveRecordPosition() : null;
     const stackRecordPosition = this.getStackRecordPosition();
+    const totalDurationMs = (hit.sweepInMs ?? 0) + hit.durationMs + (hit.sweepOutMs ?? 0) + (hit.state.fadeMs ?? 0);
     try {
       const result = await this.api(`/hits/${encodeURIComponent(hitId)}/trigger`, { method: "POST" });
-      await this.recordManualTimecodeEvent("hit", { hitId }, recordPosition, hit.durationMs, `Hit · ${hit.name}`, stackRecordPosition);
+      await this.recordManualTimecodeEvent("hit", { hitId }, recordPosition, totalDurationMs, `Hit · ${hit.name}`, stackRecordPosition);
       this.triggeredEventLabel = `Manual · ${hit.name}`;
       this.updateDisplays();
       this.notify(result.policy === "ignore" ? `${hit.name} is already active.` : `${hit.name} triggered.`, "success");
@@ -2924,8 +3315,9 @@ export class TimecodeConsole {
     event.preventDefault();
     const recordPosition = this.shouldRecordLiveCue() ? this.getLiveRecordPosition() : null;
     const stackRecordPosition = this.getStackRecordPosition();
+    const totalDurationMs = (hit.sweepInMs ?? 0) + hit.durationMs + (hit.sweepOutMs ?? 0) + (hit.state.fadeMs ?? 0);
     void this.api(`/hits/${encodeURIComponent(hit.id)}/trigger`, { method: "POST" }).then(() => {
-      return this.recordManualTimecodeEvent("hit", { hitId: hit.id }, recordPosition, hit.durationMs, `Hit · ${hit.name}`, stackRecordPosition);
+      return this.recordManualTimecodeEvent("hit", { hitId: hit.id }, recordPosition, totalDurationMs, `Hit · ${hit.name}`, stackRecordPosition);
     }).then(() => {
       this.triggeredEventLabel = `Keyboard · ${hit.name}`;
       this.updateDisplays();
@@ -2958,6 +3350,9 @@ export class TimecodeConsole {
     root.replaceChildren();
     for (const macro of this.program.macros || []) {
       const row = element("article", "effect-list-row");
+      row.dataset.contextResource = "macro";
+      row.dataset.resourceId = macro.id;
+      row.title = "Right-click to show API calls, rename, or delete this macro";
       row.draggable = true;
       row.addEventListener("dragstart", (event) => {
         event.dataTransfer?.setData("application/x-webglow-macro", macro.id);
@@ -2972,8 +3367,11 @@ export class TimecodeConsole {
         const control = button(label, action === "delete" ? "console-button danger-button" : action === "trigger" ? "console-button go-button" : "console-button subtle-button");
         control.dataset.macroId = macro.id;
         control.dataset.macroAction = action;
+        if (action === "delete") { control.hidden = true; control.dataset.contextDelete = "true"; }
         controls.append(control);
       });
+      const apiControl = window.webglowApiCallControl?.("Macro · " + macro.name, "POST", "/macros/" + encodeURIComponent(macro.id) + "/trigger");
+      if (apiControl) controls.append(apiControl);
       row.append(details, controls);
       root.append(row);
     }
@@ -3663,10 +4061,12 @@ export class TimecodeConsole {
     $("#timecode-settings-status").dataset.tone = this.locked ? "success" : "";
     const liveRecord = $("#timecode-live-record");
     liveRecord.disabled = !this.canRecordLiveCue();
-    liveRecord.title = this.songRecording
-      ? "Lighting triggers and programmer changes will be timestamped against this song's recording clock."
+    liveRecord.title = this.remoteApiRecording?.active && this.remoteApiRecording.sequenceId === this.sequence?.id
+      ? "Recording is armed. Authenticated API cue, hit, chase, and light actions will be saved on this timeline."
+      : this.songRecording
+      ? "Lighting triggers, programmer changes, and authenticated API actions are timestamped against this song's recording clock."
       : this.canRecordLiveCue()
-        ? "Record button in Program and saved effects will add actions at the current LTC position."
+        ? "Record button in Program, saved effects, and authenticated API actions will add events at the current LTC position."
         : "Start song recording, or select a song, arm LTC, and wait for signal lock to record live lighting actions.";
     this.updateSongRecordControls();
   }

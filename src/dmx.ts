@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { isIPv4 } from 'node:net';
 import { dirname } from 'node:path';
 
 import { usb as defaultUsb } from 'usb';
 
 import { ApiError } from './errors.js';
-import { PATTERNS, type DmxChannelFunction, type DmxFixtureConfig, type DmxFixtureProfile, type DmxProfileChannel, type LightResource, type Pattern } from './types.js';
+import { PATTERNS, type ArtNetFixtureConfig, type DmxChannelFunction, type DmxFixtureConfig, type DmxFixtureProfile, type DmxProfileChannel, type LightResource, type Pattern } from './types.js';
 
 export const UDMX_VENDOR_ID = 0x16c0;
 export const UDMX_PRODUCT_ID = 0x05dc;
@@ -26,8 +27,17 @@ export const STAIRVILLE_LED_PAR_64_PROFILE: DmxFixtureProfile = {
   ],
 };
 
+/** Minimal preset for a conventional single-channel dimmer/frontlight. */
+export const GENERIC_FRONTLIGHT_PROFILE: DmxFixtureProfile = {
+  id: 'generic-frontlight-1ch',
+  name: 'Generic Frontlight (1-channel dimmer)',
+  builtIn: true,
+  channels: [{ name: 'Dimmer', function: 'dimmer' }],
+};
+
 const CHANNEL_FUNCTIONS: DmxChannelFunction[] = ['operation', 'red', 'green', 'blue', 'dimmer', 'speed', 'fixed'];
 const PROFILE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const ARTNET_UNIVERSE_MAX = 32767;
 
 export function validateDmxFixtureConfig(value: unknown): DmxFixtureConfig {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -44,6 +54,31 @@ export function validateDmxFixtureConfig(value: unknown): DmxFixtureConfig {
     throw new ApiError(400, 'invalid_request', 'dmx.startAddress must be an integer from 1 to 512.', { field: 'dmx.startAddress' });
   }
   return { profileId: record.profileId, startAddress: startAddress as number };
+}
+
+export function validateArtNetFixtureConfig(value: unknown): ArtNetFixtureConfig {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new ApiError(400, 'invalid_request', 'artnet must be a JSON object.', { field: 'artnet' });
+  }
+  const record = value as Record<string, unknown>;
+  const unknown = Object.keys(record).filter((key) => !['address', 'universe', 'profileId', 'startAddress'].includes(key));
+  if (unknown.length) throw new ApiError(400, 'invalid_request', 'artnet contains unsupported fields.', { fields: unknown });
+  const address = typeof record.address === 'string' ? record.address.trim() : '';
+  if (!isIPv4(address) || address === '0.0.0.0' || address === '255.255.255.255' || Number(address.split('.')[0]) >= 224) {
+    throw new ApiError(400, 'invalid_request', 'artnet.address must be a unicast IPv4 address for the fixture.', { field: 'artnet.address' });
+  }
+  const universe = record.universe === undefined ? 0 : record.universe;
+  if (!Number.isInteger(universe) || (universe as number) < 0 || (universe as number) > ARTNET_UNIVERSE_MAX) {
+    throw new ApiError(400, 'invalid_request', `artnet.universe must be an integer from 0 to ${ARTNET_UNIVERSE_MAX}.`, { field: 'artnet.universe' });
+  }
+  if (typeof record.profileId !== 'string' || !PROFILE_ID.test(record.profileId)) {
+    throw new ApiError(400, 'invalid_request', 'artnet.profileId must be a valid fixture profile ID.', { field: 'artnet.profileId' });
+  }
+  const startAddress = record.startAddress === undefined ? 1 : record.startAddress;
+  if (!Number.isInteger(startAddress) || (startAddress as number) < 1 || (startAddress as number) > 512) {
+    throw new ApiError(400, 'invalid_request', 'artnet.startAddress must be an integer from 1 to 512.', { field: 'artnet.startAddress' });
+  }
+  return { address, universe: universe as number, profileId: record.profileId, startAddress: startAddress as number };
 }
 
 export function validateDmxFixtureProfile(value: unknown, options: { allowId?: boolean; builtIn?: boolean } = {}): DmxFixtureProfile {
@@ -116,7 +151,7 @@ export class DmxProfileStore {
       const parsed = JSON.parse(await readFile(this.dataFile, 'utf8')) as Partial<PersistedProfiles>;
       if (parsed.version !== 1 || !Array.isArray(parsed.profiles)) throw new Error('The saved DMX profiles do not match the expected format.');
       this.customProfiles = parsed.profiles.map((profile) => validateDmxFixtureProfile(profile, { allowId: true }));
-      if (new Set(this.customProfiles.map((profile) => profile.id)).size !== this.customProfiles.length || this.customProfiles.some((profile) => profile.id === STAIRVILLE_LED_PAR_64_PROFILE.id)) {
+      if (new Set(this.customProfiles.map((profile) => profile.id)).size !== this.customProfiles.length || this.customProfiles.some((profile) => [STAIRVILLE_LED_PAR_64_PROFILE.id, GENERIC_FRONTLIGHT_PROFILE.id].includes(profile.id))) {
         throw new Error('Saved DMX profile IDs must be unique and cannot replace a built-in profile.');
       }
     } catch (error) {
@@ -126,13 +161,15 @@ export class DmxProfileStore {
   }
 
   list(): DmxFixtureProfile[] {
-    return [STAIRVILLE_LED_PAR_64_PROFILE, ...this.customProfiles].map((profile) => structuredClone(profile));
+    return [STAIRVILLE_LED_PAR_64_PROFILE, GENERIC_FRONTLIGHT_PROFILE, ...this.customProfiles].map((profile) => structuredClone(profile));
   }
 
   listCustom(): DmxFixtureProfile[] { return this.customProfiles.map((profile) => structuredClone(profile)); }
 
   get(id: string): DmxFixtureProfile | undefined {
-    const profile = id === STAIRVILLE_LED_PAR_64_PROFILE.id ? STAIRVILLE_LED_PAR_64_PROFILE : this.customProfiles.find((item) => item.id === id);
+    const profile = id === STAIRVILLE_LED_PAR_64_PROFILE.id ? STAIRVILLE_LED_PAR_64_PROFILE
+      : id === GENERIC_FRONTLIGHT_PROFILE.id ? GENERIC_FRONTLIGHT_PROFILE
+        : this.customProfiles.find((item) => item.id === id);
     return profile ? structuredClone(profile) : undefined;
   }
 
@@ -156,7 +193,7 @@ export class DmxProfileStore {
   }
 
   async remove(id: string): Promise<DmxFixtureProfile> {
-    if (id === STAIRVILLE_LED_PAR_64_PROFILE.id) throw new ApiError(409, 'built_in_profile', 'Built-in DMX profiles cannot be deleted.');
+    if ([STAIRVILLE_LED_PAR_64_PROFILE.id, GENERIC_FRONTLIGHT_PROFILE.id].includes(id)) throw new ApiError(409, 'built_in_profile', 'Built-in DMX profiles cannot be deleted.');
     const index = this.customProfiles.findIndex((item) => item.id === id);
     if (index < 0) throw new ApiError(404, 'dmx_profile_not_found', 'This custom DMX profile does not exist.');
     const [removed] = this.customProfiles.splice(index, 1);
@@ -167,7 +204,7 @@ export class DmxProfileStore {
   async replaceCustom(profiles: DmxFixtureProfile[]): Promise<void> {
     const previous = this.customProfiles;
     this.customProfiles = profiles.map((profile) => validateDmxFixtureProfile(profile, { allowId: true }));
-    if (new Set(this.customProfiles.map((profile) => profile.id)).size !== this.customProfiles.length || this.customProfiles.some((profile) => profile.id === STAIRVILLE_LED_PAR_64_PROFILE.id)) {
+    if (new Set(this.customProfiles.map((profile) => profile.id)).size !== this.customProfiles.length || this.customProfiles.some((profile) => [STAIRVILLE_LED_PAR_64_PROFILE.id, GENERIC_FRONTLIGHT_PROFILE.id].includes(profile.id))) {
       this.customProfiles = previous;
       throw new ApiError(400, 'invalid_dmx_profiles', 'Showfile DMX profile IDs must be unique and cannot replace built-in profiles.');
     }
@@ -379,14 +416,41 @@ export class UdmxOutput {
 }
 
 export function buildDmxUniverse(lights: LightResource[], profiles: DmxFixtureProfile[], now = Date.now()): Uint8Array {
+  return buildAddressedUniverse(lights, profiles, now, (light) => light.kind === 'dmx' ? light.dmx : undefined, 'DMX');
+}
+
+export function buildArtNetUniverse(
+  lights: LightResource[],
+  profiles: DmxFixtureProfile[],
+  address: string,
+  universe: number,
+  now = Date.now(),
+): Uint8Array {
+  return buildAddressedUniverse(
+    lights,
+    profiles,
+    now,
+    (light) => light.kind === 'artnet' && light.artnet?.address === address && light.artnet.universe === universe ? light.artnet : undefined,
+    'Art-Net',
+  );
+}
+
+function buildAddressedUniverse(
+  lights: LightResource[],
+  profiles: DmxFixtureProfile[],
+  now: number,
+  getConfig: (light: LightResource) => { profileId: string; startAddress: number } | undefined,
+  outputName: string,
+): Uint8Array {
   const frame = new Uint8Array(512);
   const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
   for (const light of lights) {
-    if (light.kind !== 'dmx' || !light.dmx) continue;
-    const profile = profileById.get(light.dmx.profileId);
-    if (!profile) throw new ApiError(409, 'dmx_profile_not_found', `DMX profile "${light.dmx.profileId}" used by ${light.name} does not exist.`);
-    if (light.dmx.startAddress + profile.channels.length - 1 > 512) {
-      throw new ApiError(400, 'dmx_address_out_of_range', `The ${profile.name} profile on ${light.name} extends past DMX address 512.`);
+    const fixtureConfig = getConfig(light);
+    if (!fixtureConfig) continue;
+    const profile = profileById.get(fixtureConfig.profileId);
+    if (!profile) throw new ApiError(409, 'dmx_profile_not_found', `${outputName} profile "${fixtureConfig.profileId}" used by ${light.name} does not exist.`);
+    if (fixtureConfig.startAddress + profile.channels.length - 1 > 512) {
+      throw new ApiError(400, 'dmx_address_out_of_range', `The ${profile.name} profile on ${light.name} extends past ${outputName} address 512.`);
     }
     const sample = sampleDmxEffect(light.state, now);
     const hasDimmer = profile.channels.some((channel) => channel.function === 'dimmer');
@@ -403,7 +467,7 @@ export function buildDmxUniverse(lights: LightResource[], profiles: DmxFixturePr
     for (const [offset, channel] of profile.channels.entries()) {
       let value = channel.function === 'fixed' ? channel.fixedValue ?? 0 : values[channel.function];
       if (channel.function === 'operation') value = channel.operationValues?.[light.state.pattern] ?? channel.operationValues?.solid ?? value;
-      frame[light.dmx.startAddress - 1 + offset] = value;
+      frame[fixtureConfig.startAddress - 1 + offset] = value;
     }
   }
   return frame;
@@ -441,7 +505,7 @@ function sampleDmxEffect(state: LightResource['state'], now: number): DmxEffectS
   let level = 1;
   let outputColor = color;
 
-  if (state.pattern === 'multi-chase' && state.colors && state.colors.length > 1) {
+  if ((state.pattern === 'multi-chase' || state.pattern === 'color-chase') && state.colors && state.colors.length > 1) {
     const stepMs = Math.max(100, state.colorStepMs ?? 750);
     const stagePosition = (elapsedSeconds * 1_000) / stepMs + state.phaseOffset * state.colors.length;
     const stage = Math.floor(stagePosition);
@@ -469,6 +533,9 @@ function sampleDmxEffect(state: LightResource['state'], now: number): DmxEffectS
   } else if (state.pattern === 'chase' || state.pattern === 'multi-chase') {
     const progress = ((phaseCycles % 1) + 1) % 1;
     level = 0.08 + 0.92 * Math.max(0, 1 - Math.abs(progress - 0.5) * 2) ** 3;
+  } else if (state.pattern === 'color-chase') {
+    // Colour chase deliberately changes hue only; the fixture level remains fixed.
+    level = 1;
   } else if (state.pattern === 'twinkle') {
     const seed = Math.sin((elapsedSeconds * frequency + state.phaseOffset * 13.37) * 9.71);
     level = Math.max(0.12, seed > 0.72 ? 1 : 0.22 + ((seed + 1) / 2) * 0.26);
@@ -534,6 +601,26 @@ export function validateDmxPatch(lights: LightResource[], profiles: DmxFixturePr
     if (current.start <= previous.end) {
       throw new ApiError(409, 'dmx_address_overlap', `${current.light.name} overlaps ${previous.light.name} at DMX address ${current.start}.`);
     }
+  }
+}
+
+export function validateArtNetPatch(lights: LightResource[], profiles: DmxFixtureProfile[]): void {
+  const byId = new Map(profiles.map((profile) => [profile.id, profile]));
+  const intervals = new Map<string, Array<{ light: LightResource; start: number; end: number }>>();
+  for (const light of lights) {
+    if (light.kind !== 'artnet' || !light.artnet) continue;
+    const profile = byId.get(light.artnet.profileId);
+    if (!profile) throw new ApiError(400, 'dmx_profile_not_found', `Select an existing fixture profile for ${light.name}.`);
+    const end = light.artnet.startAddress + profile.channels.length - 1;
+    if (end > 512) throw new ApiError(400, 'artnet_address_out_of_range', `${light.name} ends at address ${end}; an Art-Net universe ends at 512.`);
+    const target = `${light.artnet.address}:${light.artnet.universe}`;
+    const targetIntervals = intervals.get(target) ?? [];
+    const previous = targetIntervals.find((interval) => light.artnet!.startAddress <= interval.end && end >= interval.start);
+    if (previous) {
+      throw new ApiError(409, 'artnet_address_overlap', `${light.name} overlaps ${previous.light.name} at DMX address ${Math.max(light.artnet.startAddress, previous.start)} on ${light.artnet.address}, universe ${light.artnet.universe}.`);
+    }
+    targetIntervals.push({ light, start: light.artnet.startAddress, end });
+    intervals.set(target, targetIntervals);
   }
 }
 

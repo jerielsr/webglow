@@ -2,19 +2,22 @@
   "use strict";
 
   const API = "/api/v1";
-  const VIEWS = { "/": "console", "/playback": "playback", "/timelines": "playback", "/setup": "setup", "/monitor": "monitor", "/settings": "settings" };
+  const VIEWS = { "/admin": "console", "/admin/playback": "playback", "/admin/timelines": "playback", "/admin/deck": "deck", "/admin/setup": "setup", "/admin/monitor": "monitor", "/admin/settings": "settings" };
   const state = {
     lights: [],
+    wledUrlDrafts: new Map(),
     dmxProfiles: [],
     dmxStatus: null,
+    artnetStatus: null,
     dmxPatchSignature: "",
     editingDmxProfile: null,
     dmxPatchFixtureId: "",
     scenes: [],
     stacks: [],
+    playbackFaders: [],
     selectedCueIds: new Set(),
     cueClipboard: [],
-    activeCueStackId: "main",
+    activeCueStackId: null,
     editorUndo: [],
     editorRedo: [],
     applyingEditorSnapshot: false,
@@ -23,11 +26,15 @@
     settings: {},
     status: null,
     selected: new Set(),
+    selectedGuestIds: new Set(),
     programmerGuestTarget: false,
+    programmerGuestSection: null,
+    fixturePageId: "",
     selectedFixtureGroupId: "",
     deferredInstall: null,
     metricsTimer: null,
     cloudflaredTimer: null,
+    cuePlaybackTimer: null,
     rosterTimer: null,
     metrics: null,
     guests: null,
@@ -35,7 +42,6 @@
     mediaAssets: [],
     selectedMediaId: null,
     timecodeConsole: null,
-    masterLayout: "standard",
     masterWheelControl: false,
     blackoutActive: false,
     blackoutRestoreIds: [],
@@ -43,18 +49,37 @@
     liveApplyInFlight: false,
     liveApplyQueued: false,
     activeCueId: null,
-    clearTimer: null,
-    clearArmed: false,
-    programmerAttributes: new Set(["intensity", "colour", "effect"]),
+    activeCueReleased: false,
+    footerActiveCueId: null,
+    footerActiveCueReleased: false,
+    cueReleaseInFlight: false,
+    programmerBaseline: new Map(),
+    clearAfterApply: false,
+    programmerAttributes: new Set(["intensity", "effect"]),
     draggingFixtureId: null,
     tapTimes: [],
     currentBpm: null,
-    programmer: { on: true, brightness: 80, color: "#2EA8FF", colors: ["#2EA8FF", "#FF3D81", "#FFD447"], colorTransition: "snap", colorTransitions: ["snap", "snap", "snap"], colorStepMs: 750, pattern: "solid", speed: 50, fadeMs: 1000, layers: [], mediaOpacity: 100, mediaTouched: false },
+    programmer: { on: true, brightness: 80, color: "#FFFFFF", colors: ["#2EA8FF", "#FF3D81", "#FFD447"], colorTransition: "snap", colorTransitions: ["snap", "snap", "snap"], colorStepMs: 750, pattern: "solid", speed: 50, fadeMs: 1000, layers: [], mediaOpacity: 100, mediaTouched: false },
   };
   const $ = (selector) => document.querySelector(selector);
   const toast = $("#toast");
+  const consoleFooter = $("#console-footer");
   const statusElement = $("#portal-status");
   let toastTimer = null;
+  let authRefreshPromise = null;
+
+  function updateToastFooterOffset() {
+    if (!consoleFooter) return;
+    const footerHeight = Math.ceil(consoleFooter.getBoundingClientRect().height);
+    document.documentElement.style.setProperty("--console-footer-height", `${footerHeight}px`);
+  }
+  if (consoleFooter) {
+    updateToastFooterOffset();
+    if (typeof window.ResizeObserver === "function") {
+      new window.ResizeObserver(updateToastFooterOffset).observe(consoleFooter);
+    }
+    window.addEventListener("resize", updateToastFooterOffset, { passive: true });
+  }
 
   function setStatus(message, tone = "") {
     statusElement.textContent = message;
@@ -86,7 +111,7 @@
     return false;
   }
   async function fetchEditorSnapshot() {
-    const response = await fetch(API + "/editor/snapshot", { credentials: "same-origin", headers: { Accept: "application/json" }, cache: "no-store" });
+    const response = await fetch(API + "/editor/snapshot", { credentials: "same-origin", headers: { Accept: "application/json", "X-WebGlow-Console": "true" }, cache: "no-store" });
     if (!response.ok) throw new Error("Unable to save the current programming state for undo.");
     return response.json();
   }
@@ -106,7 +131,9 @@
     const response = await fetch(API + path, {
       method,
       credentials: "same-origin",
-      headers: options.body === undefined ? { Accept: "application/json" } : { Accept: "application/json", "Content-Type": "application/json" },
+      headers: options.body === undefined
+        ? { Accept: "application/json", "X-WebGlow-Console": "true" }
+        : { Accept: "application/json", "Content-Type": "application/json", "X-WebGlow-Console": "true" },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       cache: "no-store",
     });
@@ -139,15 +166,27 @@
     node.type = "button";
     return node;
   }
+  function refreshAuthStatusAndShowLogin() {
+    if (authRefreshPromise) return authRefreshPromise;
+    authRefreshPromise = api("/auth/status")
+      .then((status) => { state.status = status; showAuth(); })
+      .catch(() => { showAuth(); })
+      .finally(() => { authRefreshPromise = null; });
+    return authRefreshPromise;
+  }
   function handleError(error, inline) {
-    const message = error instanceof Error ? error.message : "The request could not be completed.";
+    const unauthorized = error?.status === 401;
+    const message = unauthorized
+      ? "Your portal session could not be verified. Sign in with your portal username and password; Bearer tokens are only for external API clients."
+      : error instanceof Error ? error.message : "The request could not be completed.";
     if (inline) {
       inline.textContent = message;
+      if (unauthorized) void refreshAuthStatusAndShowLogin();
       return;
     }
     setStatus(message, "error");
     notify(message, "error");
-    if (error?.status === 401) showAuth();
+    if (unauthorized) void refreshAuthStatusAndShowLogin();
   }
   function displayUrl(id) {
     const base = state.settings.publicBaseUrl || window.location.origin;
@@ -155,34 +194,80 @@
   }
   function guestJoinUrl() {
     const base = state.settings.publicBaseUrl || window.location.origin;
-    return new URL("join", base.replace(/\/$/, "") + "/").toString();
+    return new URL("/", base).toString();
   }
   async function copyText(value) {
-    try {
-      await navigator.clipboard.writeText(value);
-    } catch {
-      const helper = document.createElement("textarea");
-      helper.value = value;
-      helper.setAttribute("readonly", "");
-      helper.style.position = "fixed";
-      helper.style.opacity = "0";
-      document.body.append(helper);
-      helper.select();
-      document.execCommand("copy");
-      helper.remove();
+    const text = String(value ?? "");
+    if (typeof window.webglowDesktop?.writeClipboardText === "function") {
+      try {
+        await window.webglowDesktop.writeClipboardText(text);
+        return true;
+      } catch {
+        // Fall through to the browser clipboard paths if desktop IPC is unavailable.
+      }
     }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // Clipboard API access can be unavailable outside a secure browser context.
+    }
+
+    const helper = document.createElement("textarea");
+    const previousFocus = document.activeElement;
+    helper.value = text;
+    helper.setAttribute("readonly", "");
+    helper.setAttribute("aria-hidden", "true");
+    helper.tabIndex = -1;
+    Object.assign(helper.style, {
+      position: "fixed",
+      top: "0",
+      left: "0",
+      width: "1px",
+      height: "1px",
+      padding: "0",
+      border: "0",
+      opacity: "0",
+      fontSize: "16px",
+    });
+    document.body.append(helper);
+    let copied = false;
+    try {
+      helper.focus({ preventScroll: true });
+      helper.select();
+      helper.setSelectionRange(0, helper.value.length);
+      copied = document.execCommand("copy");
+    } catch {
+      copied = false;
+    } finally {
+      helper.remove();
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus({ preventScroll: true });
+      }
+    }
+    if (!copied) notify("Could not copy to the clipboard. Select the displayed text and copy it manually.", "error");
+    return copied;
   }
   function apiCallControl(title, method, path, body, additionalRequests = []) {
-    const base = state.settings.publicBaseUrl || window.location.origin;
-    const quoteShell = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
     const control = element("div", "api-call-control");
     const trigger = button("API", "api-call-trigger");
-    trigger.title = "Hover or focus to view and copy the prefilled API request";
+    trigger.title = "Click for API examples, or right-click this item";
     trigger.setAttribute("aria-label", "Show API call for " + title);
-    const tooltip = element("div", "api-call-tooltip");
-    tooltip.setAttribute("role", "group");
-    tooltip.append(element("strong", "", title));
-    [{ method, path, body }, ...additionalRequests].forEach((request) => {
+    trigger.addEventListener("click", () => openApiCallDialog(title, [{ method, path, body }, ...additionalRequests]));
+    control.append(trigger);
+    return control;
+  }
+  window.webglowApiCallControl = apiCallControl;
+  function openApiCallDialog(title, requests) {
+    const dialog = $("#api-call-dialog");
+    const root = $("#api-call-dialog-requests");
+    const base = state.settings.publicBaseUrl || window.location.origin;
+    const quoteShell = (value) => "'" + String(value).replaceAll("'", "'\\''") + "'";
+    $("#api-call-dialog-title").textContent = title;
+    root.replaceChildren();
+    requests.forEach((request) => {
       const url = new URL(API + request.path, base).toString();
       const serializedBody = request.body === undefined ? "" : JSON.stringify(request.body, null, 2);
       const curl = [
@@ -190,38 +275,507 @@
         "  --header 'Authorization: Bearer <YOUR_TOKEN>'",
         ...(request.body === undefined ? [] : ["  --header 'Content-Type: application/json'", "  --data-raw " + quoteShell(serializedBody)]),
       ].join(" \\\n");
-      const example = element("div", "api-call-request");
+      const example = element("article", "api-call-request");
       if (request.label) example.append(element("strong", "", request.label));
       example.append(element("code", "api-call-endpoint", request.method + " " + url));
       if (serializedBody) example.append(element("pre", "api-call-body", serializedBody));
       const actions = element("div", "api-call-actions");
       const copyUrl = button("Copy URL", "api-call-copy");
-      copyUrl.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        await copyText(url);
-        notify("API URL copied.", "success");
-      });
+      copyUrl.addEventListener("click", async () => { if (await copyText(url)) notify("API URL copied.", "success"); });
       const copy = button("Copy cURL", "api-call-copy");
-      copy.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        await copyText(curl);
-        notify("API cURL copied. Replace <YOUR_TOKEN> with your Bearer token.", "success");
-      });
+      copy.addEventListener("click", async () => { if (await copyText(curl)) notify("API cURL copied. Replace <YOUR_TOKEN> with your Bearer token.", "success"); });
       actions.append(copyUrl, copy);
       example.append(actions);
-      tooltip.append(example);
+      root.append(example);
     });
-    control.append(trigger, tooltip);
-    return control;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
   }
-  window.webglowApiCallControl = apiCallControl;
+  $("#api-call-dialog-close").addEventListener("click", () => $("#api-call-dialog").close());
+  $("#wled-preset-close").addEventListener("click", () => $("#wled-preset-dialog").close());
+  $("#wled-preset-dialog").addEventListener("click", (event) => { if (event.target === event.currentTarget) event.currentTarget.close(); });
+  $("#wled-preset-select").addEventListener("change", () => { $("#wled-preset-apply").disabled = !$("#wled-preset-select").value; });
+  $("#wled-preset-refresh").addEventListener("click", () => { const id = $("#wled-preset-dialog").dataset.lightId; if (id) void loadWledPresetChoices(id); });
+  $("#wled-preset-target").addEventListener("change", () => {
+    const lightId = $("#wled-preset-target").value;
+    const light = state.lights.find((candidate) => candidate.id === lightId);
+    if (!light || light.kind !== "wled") return;
+    $("#wled-preset-dialog").dataset.lightId = lightId;
+    $("#wled-preset-title").textContent = "WLED presets · " + light.name;
+    void loadWledPresetChoices(lightId);
+  });
+  $("#wled-preset-apply").addEventListener("click", async () => {
+    const dialog = $("#wled-preset-dialog");
+    const lightId = dialog.dataset.lightId;
+    const presetId = Number($("#wled-preset-select").value);
+    if (!lightId || !Number.isInteger(presetId)) return;
+    try {
+      const result = await api("/lights/" + encodeURIComponent(lightId) + "/wled/preset", { method: "POST", body: { presetId } });
+      const index = state.lights.findIndex((light) => light.id === lightId);
+      if (index >= 0 && result.light) state.lights[index] = result.light;
+      $("#wled-preset-status").textContent = `Active on WLED: preset ${result.activePreset.id} · ${result.activePreset.name}`;
+      $("#wled-preset-off").disabled = false;
+      renderFixtureGrid(); renderSetupLights();
+      notify(`WLED preset ${result.activePreset.id} · ${result.activePreset.name} triggered.`, "success");
+    } catch (error) { handleError(error); }
+  });
+  $("#wled-preset-off").addEventListener("click", async () => {
+    const dialog = $("#wled-preset-dialog");
+    const lightId = dialog.dataset.lightId;
+    if (!lightId) return;
+    try {
+      const result = await api("/lights/" + encodeURIComponent(lightId) + "/wled/preset", { method: "POST", body: { presetId: null } });
+      const index = state.lights.findIndex((light) => light.id === lightId);
+      if (index >= 0 && result.light) state.lights[index] = result.light;
+      $("#wled-preset-status").textContent = "Preset off · WLED segment returned to Solid.";
+      $("#wled-preset-select").value = "";
+      $("#wled-preset-off").disabled = true;
+      renderFixtureGrid(); renderSetupLights();
+      notify("WLED preset stopped; the segment is now using Solid.", "success");
+    } catch (error) { handleError(error); }
+  });
+  $("#api-call-dialog").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) event.currentTarget.close();
+  });
+  $("#resource-name-close").addEventListener("click", () => $("#resource-name-dialog").close("cancel"));
+  $("#resource-name-cancel").addEventListener("click", () => $("#resource-name-dialog").close("cancel"));
+  $("#resource-name-dialog").addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) event.currentTarget.close("cancel");
+  });
+  const resourceContextMenu = element("div", "resource-context-menu");
+  resourceContextMenu.hidden = true;
+  resourceContextMenu.setAttribute("role", "menu");
+  resourceContextMenu.setAttribute("aria-label", "Item actions");
+  document.body.append(resourceContextMenu);
+  function closeResourceContextMenu() {
+    resourceContextMenu.hidden = true;
+    resourceContextMenu.replaceChildren();
+  }
+  function addContextMenuAction(label, action, destructive = false) {
+    const control = button(label, "resource-context-menu-action" + (destructive ? " destructive" : ""));
+    control.setAttribute("role", "menuitem");
+    control.addEventListener("click", () => {
+      closeResourceContextMenu();
+      action();
+    });
+    resourceContextMenu.append(control);
+  }
+  document.addEventListener("contextmenu", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const resource = target?.closest(".fixture-item, .fixture-group-entry, .guest-section-card, .fixture-page-tab, .cue-stack-tab, .cue-row, .effect-list-row, .timecode-sequence-card, .playback-fader-card, .setup-row, .dmx-profile-card, .media-card");
+    const trigger = resource?.querySelector(".api-call-trigger");
+    const deleteControl = resource?.querySelector("[data-context-delete]");
+    let apiAction = trigger ? () => trigger.click() : null;
+    let deleteAction = deleteControl ? () => deleteControl.click() : null;
+    let deleteLabel = "Delete…";
+    let fixtureCopyAction = null;
+    let fixtureCopyLabel = "Copy selected attributes to programmer";
+    let fixtureMergePasteAction = null;
+    let fixtureMergePasteLabel = "Paste programmer attributes here · merge";
+    let fixtureOverwriteAction = null;
+    let freeShowAction = null;
+    const resourceKind = resource?.dataset.contextResource;
+    const resourceId = resource?.dataset.resourceId;
+    const renameableResources = ["cue", "cue-stack", "fixture-group", "fixture-page", "fixture", "dmx-profile", "sequence", "chase", "hit", "macro", "playback-fader"];
+    const renameAction = renameableResources.includes(resourceKind) && resourceId ? () => { void renameResourceFromContext(resourceKind, resourceId); } : null;
+    if (resourceKind === "fixture") {
+      const light = state.lights.find((candidate) => candidate.id === resourceId);
+      if (light) {
+        if (!apiAction) apiAction = () => openApiCallDialog("Fixture · " + light.name, fixtureApiRequests(light));
+        const selectedAttributes = selectedFixtureAttributes(light);
+        if (selectedAttributes.length) {
+          fixtureCopyLabel = "Copy " + formatFixtureAttributes(selectedAttributes) + " to programmer";
+          fixtureCopyAction = () => copyFixtureAttributesToProgrammer(light);
+        }
+        const pasteAttributes = selectedAttributesForPaste(light);
+        if (pasteAttributes.length) {
+          fixtureMergePasteLabel = "Paste " + formatFixtureAttributes(pasteAttributes) + " · merge";
+          fixtureMergePasteAction = () => { void pasteProgrammerToFixture(light, "merge"); };
+        }
+        fixtureOverwriteAction = () => { void pasteProgrammerToFixture(light, "overwrite"); };
+      }
+    }
+    if (resourceKind === "cue") {
+      const scene = state.scenes.find((candidate) => candidate.id === resourceId);
+      if (scene) {
+        apiAction = () => openApiCallDialog("Cue " + scene.id + " · " + scene.name, cueApiRequests(scene));
+        freeShowAction = () => openCueApiModal(scene);
+      }
+    }
+    if (resourceKind === "hit") {
+      const hit = state.timecodeConsole?.program?.hits?.find((candidate) => candidate.id === resourceId);
+      if (hit) {
+        apiAction = () => openApiCallDialog("HIT · " + hit.name, [
+          { label: "Trigger HIT", method: "POST", path: "/hits/" + encodeURIComponent(hit.id) + "/trigger" },
+        ]);
+        freeShowAction = () => openFreeShowTriggerModal("hit", hit);
+      }
+    }
+    if (resourceKind === "sequence") {
+      const sequence = state.timecodeConsole?.program?.sequences?.find((candidate) => candidate.id === resourceId);
+      if (sequence) {
+        apiAction = () => openApiCallDialog("Song timeline · " + sequence.name, [
+          { label: "Start at zero", method: "POST", path: "/timecode/sequences/" + encodeURIComponent(sequence.id) + "/playback", body: { action: "go", positionMs: 0 } },
+          { label: "Start at 42 seconds", method: "POST", path: "/timecode/sequences/" + encodeURIComponent(sequence.id) + "/playback", body: { action: "go", positionMs: 42000 } },
+          { label: "Pause timeline", method: "POST", path: "/timecode/sequences/" + encodeURIComponent(sequence.id) + "/playback", body: { action: "pause" } },
+          { label: "Stop timeline", method: "POST", path: "/timecode/sequences/" + encodeURIComponent(sequence.id) + "/playback", body: { action: "stop" } },
+        ]);
+        freeShowAction = () => openFreeShowTriggerModal("sequence", sequence);
+      }
+    }
+    if (resourceKind === "playback-fader") {
+      const fader = state.playbackFaders.find((candidate) => candidate.id === resourceId);
+      if (fader) {
+        deleteLabel = "Remove fader…";
+        deleteAction = () => { void removePlaybackFader(fader.id); };
+        apiAction = () => openApiCallDialog("Playback fader · " + fader.name, [
+          { label: "GO / trigger", method: "POST", path: "/playback/faders/" + encodeURIComponent(fader.id) + "/control", body: { action: fader.targetType === "stack" ? "go" : "trigger" } },
+          { label: "Back / release", method: "POST", path: "/playback/faders/" + encodeURIComponent(fader.id) + "/control", body: { action: fader.targetType === "stack" ? "back" : "release" } },
+          { label: "FreeShow control key", method: "GET", path: "/playback/faders/" + encodeURIComponent(fader.id) + "/trigger-token" },
+        ]);
+        freeShowAction = () => openFreeShowTriggerModal("fader", fader);
+      }
+    }
+    if (resourceKind === "cue-stack") {
+      const stack = state.stacks.find((candidate) => candidate.id === resourceId);
+      if (stack) {
+        const path = "/cue-stacks/" + encodeURIComponent(stack.id);
+        apiAction = () => openApiCallDialog("Cue stack · " + stack.name, [
+          { label: "GO next cue", method: "POST", path: path + "/go" },
+          { label: "Back to previous cue", method: "POST", path: path + "/back" },
+        ]);
+        deleteAction = () => { void deleteCueStackById(stack.id); };
+        if (stack.id === "main") deleteLabel = "Delete Main stack…";
+      }
+    }
+    if (resourceKind === "fixture-group") {
+      const group = (state.settings.fixtureGroups || []).find((candidate) => candidate.id === resourceId);
+      if (group) deleteAction = () => { void deleteFixtureGroup(group); };
+    }
+    if (resourceKind === "dmx-profile") {
+      const profile = state.dmxProfiles.find((candidate) => candidate.id === resourceId);
+      if (profile) apiAction = () => openApiCallDialog("DMX profile · " + profile.name, [
+        { label: "List DMX profiles", method: "GET", path: "/dmx/profiles" },
+        { label: "Update profile", method: "PATCH", path: "/dmx/profiles/" + encodeURIComponent(profile.id), body: { name: profile.name, channels: profile.channels } },
+        { label: "Delete profile", method: "DELETE", path: "/dmx/profiles/" + encodeURIComponent(profile.id) },
+      ]);
+    }
+    if (resourceKind === "media") {
+      const asset = state.mediaAssets.find((candidate) => candidate.id === resourceId);
+      if (asset) apiAction = () => openApiCallDialog(asset.name || "Media asset · " + asset.id, [
+        { label: "List media assets", method: "GET", path: "/media" },
+        ...(!asset.builtIn ? [{ label: "Delete media asset", method: "DELETE", path: "/media/" + encodeURIComponent(asset.id) }] : []),
+      ]);
+    }
+    if (resourceKind === "fixture-page" || resource?.dataset.contextDelete === "fixture-page") {
+      const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+      const pageId = resourceId || resource?.dataset.pageId;
+      if (pages.length > 1) deleteAction = () => { void deleteFixturePage(pageId); };
+    }
+    if (resourceKind === "sequence") deleteAction = () => { void state.timecodeConsole?.deleteResource("sequence", resourceId); };
+    if (!apiAction && !freeShowAction && !renameAction && !deleteAction) return;
+    event.preventDefault();
+    closeResourceContextMenu();
+    if (apiAction) addContextMenuAction("Show API calls", apiAction);
+    if (fixtureCopyAction) addContextMenuAction(fixtureCopyLabel, fixtureCopyAction);
+    if (fixtureMergePasteAction) addContextMenuAction(fixtureMergePasteLabel, fixtureMergePasteAction);
+    if (fixtureOverwriteAction) addContextMenuAction("Overwrite fixture look from programmer", fixtureOverwriteAction);
+    if (freeShowAction) addContextMenuAction("FreeShow trigger key…", freeShowAction);
+    if (renameAction) addContextMenuAction("Rename…", renameAction);
+    if (deleteAction) addContextMenuAction(deleteLabel, deleteAction, true);
+    resourceContextMenu.hidden = false;
+    const bounds = resourceContextMenu.getBoundingClientRect();
+    resourceContextMenu.style.left = Math.max(8, Math.min(event.clientX, window.innerWidth - bounds.width - 8)) + "px";
+    resourceContextMenu.style.top = Math.max(8, Math.min(event.clientY, window.innerHeight - bounds.height - 8)) + "px";
+    resourceContextMenu.querySelector("button")?.focus({ preventScroll: true });
+  });
+
+  function selectedFixtureAttributes(light) {
+    const capabilities = lightCapabilities(light);
+    return ["intensity", "colour", "effect"].filter((attribute) => state.programmerAttributes.has(attribute) && (
+      attribute === "intensity" ? capabilities.intensity : attribute === "colour" ? capabilities.color : capabilities.effects
+    ));
+  }
+  function selectedAttributesForPaste(light) {
+    return selectedFixtureAttributes(light);
+  }
+  function copyFixtureAttributesToProgrammer(light) {
+    const attributes = selectedFixtureAttributes(light);
+    if (!attributes.length) {
+      notify("Select at least one attribute supported by this fixture.", "error");
+      return;
+    }
+    const source = light.state;
+    const next = { ...state.programmer };
+    if (attributes.includes("intensity")) next.brightness = source.brightness;
+    if (attributes.includes("colour")) next.color = source.color;
+    if (attributes.includes("effect")) {
+      next.pattern = source.pattern || "solid";
+      next.speed = source.speed ?? 50;
+      next.colors = Array.isArray(source.colors) && source.colors.length >= 2
+        ? [...source.colors]
+        : [source.color || "#FFFFFF", source.color || "#FFFFFF"];
+      next.colorTransition = source.colorTransition || "snap";
+      next.colorTransitions = Array.isArray(source.colorTransitions) ? [...source.colorTransitions] : [];
+      next.colorStepMs = source.colorStepMs ?? 750;
+      next.phaseOffset = source.phaseOffset ?? 0;
+      next.layers = Array.isArray(source.layers) ? source.layers.map((layer) => ({ ...layer })) : [];
+      next.mediaUrl = source.mediaUrl || null;
+      next.mediaKind = source.mediaKind || null;
+      next.mediaOpacity = source.mediaOpacity ?? 100;
+    }
+    setProgrammerInputs(next);
+    updateMultiChaseControls();
+    updateProgrammerCapabilities();
+    notify("Copied " + formatFixtureAttributes(attributes) + " from “" + light.name + "” to the programmer. Output was not changed.", "success");
+  }
+  function formatFixtureAttributes(attributes) {
+    const labels = { intensity: "dimmer", colour: "colour", effect: "effect" };
+    return attributes.map((attribute) => labels[attribute] || attribute).join(" + ");
+  }
+  function programmerEffectPatch(programmer) {
+    const palettePattern = programmer.pattern === "multi-chase" || programmer.pattern === "color-chase";
+    return {
+      pattern: programmer.pattern || "solid",
+      speed: programmer.speed ?? 50,
+      colors: palettePattern && Array.isArray(programmer.colors) && programmer.colors.length >= 2 ? programmer.colors : null,
+      colorTransition: programmer.colorTransition || "snap",
+      colorTransitions: palettePattern && Array.isArray(programmer.colorTransitions) && programmer.colorTransitions.length >= 2 ? programmer.colorTransitions : null,
+      colorStepMs: programmer.colorStepMs ?? 750,
+      phaseOffset: programmer.phaseOffset ?? 0,
+      layers: Array.isArray(programmer.layers) ? programmer.layers : [],
+      mediaUrl: programmer.mediaUrl || null,
+      mediaKind: programmer.mediaKind || null,
+      mediaOpacity: programmer.mediaOpacity ?? 100,
+    };
+  }
+  function programmerPatchForFixture(light, mode) {
+    const overwrite = mode === "overwrite";
+    const capabilities = lightCapabilities(light);
+    const attributes = overwrite
+      ? ["intensity", "colour", "effect"].filter((attribute) => attribute === "intensity" ? capabilities.intensity : attribute === "colour" ? capabilities.color : capabilities.effects)
+      : selectedAttributesForPaste(light);
+    const programmer = effectiveProgrammer();
+    const patch = { fadeMs: programmer.fadeMs };
+    if (attributes.includes("intensity")) {
+      patch.on = true;
+      patch.brightness = programmer.brightness;
+    }
+    if (attributes.includes("colour")) patch.color = programmer.color;
+    if (attributes.includes("effect")) Object.assign(patch, programmerEffectPatch(programmer));
+    return { attributes, patch };
+  }
+  async function pasteProgrammerToFixture(light, mode) {
+    const { attributes, patch } = programmerPatchForFixture(light, mode);
+    if (!attributes.length) {
+      notify("Select an attribute supported by “" + light.name + "” before pasting.", "error");
+      return;
+    }
+    try {
+      const result = await api("/lights/" + encodeURIComponent(light.id), { method: "PATCH", body: patch });
+      const updated = result?.light || result;
+      state.lights = state.lights.map((candidate) => candidate.id === light.id ? updated : candidate);
+      renderFixtureGrid();
+      renderSetupLights();
+      updateProgrammerCapabilities();
+      notify(mode === "overwrite"
+        ? "Overwrote “" + light.name + "” with the complete programmer look."
+        : "Merged " + formatFixtureAttributes(attributes) + " into “" + light.name + "”; other attributes were preserved.", "success");
+    } catch (error) { handleError(error); }
+  }
+
+  function promptResourceName(title, currentName) {
+    const dialog = $("#resource-name-dialog");
+    const input = $("#resource-name-value");
+    $("#resource-name-title").textContent = title;
+    dialog.returnValue = "";
+    input.value = currentName;
+    return new Promise((resolve) => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "save" ? input.value.trim() : null), { once: true });
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.setAttribute("open", "");
+      window.requestAnimationFrame(() => { input.focus(); input.select(); });
+    });
+  }
+  async function renameResourceFromContext(kind, id) {
+    if (["chase", "hit", "macro", "sequence"].includes(kind)) {
+      await state.timecodeConsole?.renameResource(kind, id);
+      return;
+    }
+    if (kind === "cue") {
+      const scene = state.scenes.find((candidate) => candidate.id === id);
+      if (!scene) return;
+      const name = window.prompt("Rename cue", scene.name)?.trim();
+      if (!name || name === scene.name) return;
+      try {
+        const result = await api("/scenes/" + encodeURIComponent(id), { method: "PATCH", body: { name } });
+        state.scenes = state.scenes.map((candidate) => candidate.id === id ? result.scene : candidate);
+        renderCueList();
+        notify("Cue renamed.", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "cue-stack") {
+      const stack = state.stacks.find((candidate) => candidate.id === id);
+      if (!stack) return;
+      const name = await promptResourceName("Rename cue stack", stack.name);
+      if (!name || name === stack.name) return;
+      try {
+        const result = await api("/cue-stacks/" + encodeURIComponent(id), { method: "PATCH", body: { name } });
+        state.stacks = state.stacks.map((candidate) => candidate.id === id ? result.stack : candidate);
+        renderCueList();
+        notify("Cue stack renamed.", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "playback-fader") {
+      const fader = state.playbackFaders.find((candidate) => candidate.id === id);
+      if (!fader) return;
+      const name = await promptResourceName("Rename playback fader", fader.name);
+      if (!name || name === fader.name) return;
+      try {
+        const faders = state.playbackFaders.map((candidate) => candidate.id === id ? { ...candidate, name } : candidate);
+        const result = await api("/playback/faders", { method: "PUT", body: { faders } });
+        state.playbackFaders = result.faders || faders;
+        renderPlaybackFaderDeck();
+        notify("Playback fader renamed.", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "fixture-group") {
+      const group = (state.settings.fixtureGroups || []).find((candidate) => candidate.id === id);
+      if (!group) return;
+      const name = window.prompt("Rename fixture group", group.name)?.trim();
+      if (!name || name === group.name) return;
+      try { await persistFixtureGroupUpdate(group, { name }, "renamed"); }
+      catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "fixture") {
+      const light = state.lights.find((candidate) => candidate.id === id);
+      if (!light) return;
+      const name = window.prompt("Rename fixture", light.name)?.trim();
+      if (!name || name === light.name) return;
+      try {
+        const updated = await api("/lights/" + encodeURIComponent(id), { method: "PATCH", body: { name } });
+        state.lights = state.lights.map((candidate) => candidate.id === id ? { ...candidate, ...updated } : candidate);
+        renderFixtureGrid();
+        renderSetupLights();
+        notify("Fixture renamed.", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "dmx-profile") {
+      const profile = state.dmxProfiles.find((candidate) => candidate.id === id);
+      if (!profile || profile.builtIn) return;
+      const name = window.prompt("Rename DMX profile", profile.name)?.trim();
+      if (!name || name === profile.name) return;
+      try {
+        const result = await api("/dmx/profiles/" + encodeURIComponent(id), { method: "PATCH", body: { name, channels: profile.channels } });
+        state.dmxProfiles = state.dmxProfiles.map((candidate) => candidate.id === id ? result.profile : candidate);
+        renderDmxSetup();
+        renderSetupLights();
+        notify("DMX profile renamed.", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    if (kind === "fixture-page") {
+      const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+      const page = pages.find((candidate) => candidate.id === id);
+      if (!page) return;
+      const name = window.prompt("Rename fixture page", page.name)?.trim();
+      if (!name || name === page.name) return;
+      if (pages.some((candidate) => candidate.id !== page.id && candidate.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        notify("Fixture page names must be unique.", "error");
+        return;
+      }
+      page.name = name;
+      await persistFixturePages(pages, "Fixture page renamed.");
+    }
+  }
+  document.addEventListener("pointerdown", (event) => {
+    if (!resourceContextMenu.hidden && event.target instanceof Node && !resourceContextMenu.contains(event.target)) closeResourceContextMenu();
+  });
+  window.addEventListener("scroll", closeResourceContextMenu, true);
+  window.addEventListener("resize", closeResourceContextMenu);
+  function hasExplicitProgrammerTarget() {
+    return state.selected.size > 0 || state.selectedGuestIds.size > 0 || state.programmerGuestTarget;
+  }
+  function selectedProgrammerIds() {
+    const phoneIds = state.programmerGuestTarget
+      ? state.settings.guestControlMode === "scalable"
+        ? state.lights.filter((light) => light.guest && (!state.programmerGuestSection || light.guest.section === state.programmerGuestSection)).map((light) => light.id)
+        : state.lights.filter((light) => light.guest).map((light) => light.id)
+      : [...state.selectedGuestIds];
+    return [...new Set([...state.selected, ...phoneIds])];
+  }
   function targetIds() {
-    if (state.programmerGuestTarget) return selectedLights().map((light) => light.id);
-    return state.selected.size ? [...state.selected] : "all";
+    const ids = selectedProgrammerIds();
+    if (ids.length) return ids;
+    return hasExplicitProgrammerTarget() ? [] : "all";
   }
   function selectedLights() {
-    if (state.programmerGuestTarget) return state.lights.filter((light) => light.guest);
-    return state.selected.size ? state.lights.filter((light) => state.selected.has(light.id)) : state.lights;
+    const ids = selectedProgrammerIds();
+    if (ids.length) {
+      const selected = new Set(ids);
+      return state.lights.filter((light) => selected.has(light.id));
+    }
+    return hasExplicitProgrammerTarget() ? [] : state.lights;
+  }
+  function lightCapabilities(light) {
+    const profileId = light.kind === "dmx" ? light.dmx?.profileId : light.kind === "artnet" ? light.artnet?.profileId : null;
+    if (!profileId) return { intensity: true, color: true, effects: true, dimmerOnly: false };
+    const profile = state.dmxProfiles.find((candidate) => candidate.id === profileId);
+    const channels = profile?.channels || [];
+    const functions = new Set(channels.map((channel) => channel.function));
+    const color = ["red", "green", "blue"].every((channel) => functions.has(channel));
+    const dimmerOnly = channels.length === 1 && functions.has("dimmer");
+    return {
+      intensity: functions.has("dimmer") || color,
+      color,
+      effects: !dimmerOnly && (color || functions.has("operation") || functions.has("speed")),
+      dimmerOnly,
+    };
+  }
+  function programmerCapabilities(lights = selectedLights()) {
+    if (!lights.length) return { intensity: true, color: true, effects: true, dimmerOnly: false };
+    const perLight = lights.map(lightCapabilities);
+    return {
+      intensity: perLight.some((capability) => capability.intensity),
+      color: perLight.some((capability) => capability.color),
+      effects: perLight.some((capability) => capability.effects),
+      dimmerOnly: perLight.every((capability) => capability.dimmerOnly),
+      hasDimmerOnly: perLight.some((capability) => capability.dimmerOnly),
+    };
+  }
+  function updateProgrammerCapabilities() {
+    const lights = selectedLights();
+    const capabilities = programmerCapabilities(lights);
+    const wledTargets = lights.filter((light) => light.kind === "wled");
+    const wledPresetsButton = $("#programmer-wled-presets");
+    wledPresetsButton.disabled = wledTargets.length === 0;
+    wledPresetsButton.textContent = wledTargets.length > 1 ? "WLED presets · " + wledTargets.length : "WLED presets";
+    wledPresetsButton.title = wledTargets.length > 1
+      ? "Choose a selected WLED fixture, then choose one of its saved presets"
+      : wledTargets.length === 1 ? "Choose a saved preset for the selected WLED fixture" : "Select a WLED fixture to browse its saved presets";
+    const colorTab = document.querySelector('[data-attribute="colour"]');
+    const effectTab = document.querySelector('[data-attribute="effect"]');
+    colorTab.hidden = !capabilities.color;
+    effectTab.hidden = !capabilities.effects;
+    $("#programmer-colour-controls").hidden = !capabilities.color;
+    $("#programmer-speed-control").hidden = !capabilities.effects;
+    $("#programmer-pattern-control").hidden = !capabilities.effects;
+    $("#programmer-direction-control").hidden = !capabilities.effects;
+    $("#programmer-tap-control").hidden = !capabilities.effects;
+    $("#programmer-effect-presets").hidden = !capabilities.effects;
+    $("#visual-layer-panel").hidden = !capabilities.effects;
+    $("#make-chase").hidden = !capabilities.effects;
+    const note = $("#programmer-capability-note");
+    note.hidden = !capabilities.hasDimmerOnly;
+    note.textContent = capabilities.dimmerOnly
+      ? "This fixture profile only supports dimmer intensity. Colour and effect controls are unavailable."
+      : "Some selected fixtures are dimmer-only. Colour and effects will apply only to fixtures whose profiles support them.";
+    updateMultiChaseControls();
   }
   function colorClamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
@@ -373,6 +927,11 @@
   const QUICK_EFFECT_PRESETS = {
     chase: { pattern: "chase", speed: 55, fadeMs: 450 },
     "color-chase": {
+      pattern: "color-chase", speed: 42, fadeMs: 450,
+      colors: ["#38BDF8", "#A78BFA", "#FB7185", "#FBBF24"],
+      colorTransitions: ["fade", "ramp-up", "snap", "ramp-down"], colorStepMs: 700,
+    },
+    "multi-color-chase": {
       pattern: "multi-chase", speed: 42, fadeMs: 450,
       colors: ["#38BDF8", "#A78BFA", "#FB7185", "#FBBF24"],
       colorTransitions: ["fade", "ramp-up", "snap", "ramp-down"], colorStepMs: 700,
@@ -392,6 +951,7 @@
     $("#program-speed").value = String(preset.speed);
     $("#program-speed-output").textContent = preset.speed + "%";
     $("#program-fade").value = String(preset.fadeMs);
+    persistProgramFadePreference();
     if (preset.colors) {
       state.programmer.colors = [...preset.colors];
       state.programmer.colorTransitions = [...preset.colorTransitions];
@@ -412,13 +972,17 @@
     scheduleProgrammerApply();
   }
   function updateMultiChaseControls() {
-    const enabled = $("#program-pattern").value === "chase" && state.programmer.pattern === "multi-chase";
+    const supportsColor = programmerCapabilities(selectedLights()).color;
+    const enabled = supportsColor && $("#program-pattern").value === "chase" && state.programmer.pattern === "multi-chase";
+    const colorOnly = supportsColor && $("#program-pattern").value === "color-chase";
     const trigger = $("#multi-chase-toggle");
     trigger.setAttribute("aria-pressed", String(enabled));
     trigger.classList.toggle("active", enabled);
     trigger.innerHTML = enabled ? '<span aria-hidden="true">✓</span><span>Multi-colour on</span>' : '<span aria-hidden="true">＋</span><span>Add colours</span>';
     trigger.title = enabled ? "Turn off the multi-colour chase" : "Add colours and automatically select a multi-colour chase";
-    $("#multi-chase-options").hidden = !enabled;
+    trigger.hidden = !supportsColor || colorOnly;
+    $("#multi-chase-options").hidden = !supportsColor || (!enabled && !colorOnly);
+    $(".multi-chase-palette-heading strong").textContent = colorOnly ? "Colour-change palette · dimmer stays fixed" : "Chase palette";
   }
   function renderPalettePickers(colors, transitions) {
     const root = $("#program-color-palette");
@@ -492,6 +1056,7 @@
     return [...document.querySelectorAll(".visual-layer-card")].map((card) => ({
       id: card.dataset.layerId,
       pattern: card.querySelector("[data-layer-field=pattern]").value,
+      direction: card.querySelector("[data-layer-field=direction]").value,
       color: card.querySelector("[data-layer-field=color]").value.toUpperCase(),
       opacity: Number(card.querySelector("[data-layer-field=opacity]").value),
       density: Number(card.querySelector("[data-layer-field=density]").value),
@@ -518,9 +1083,17 @@
       patternLabel.append(element("span", "", "Pattern"));
       const pattern = document.createElement("select");
       pattern.dataset.layerField = "pattern";
-      [["snowflakes", "Falling snowflakes"], ["squares", "Square grid"], ["orbit", "Rotating circles"]].forEach(([value, label]) => pattern.add(new Option(label, value)));
-      pattern.value = ["snowflakes", "squares", "orbit"].includes(layer.pattern) ? layer.pattern : "snowflakes";
+      [["snowflakes", "Falling snowflakes"], ["squares", "Square grid"], ["orbit", "Rotating circles"], ["bar-sweep", "Moving light bar"]].forEach(([value, label]) => pattern.add(new Option(label, value)));
+      pattern.value = ["snowflakes", "squares", "orbit", "bar-sweep"].includes(layer.pattern) ? layer.pattern : "snowflakes";
       patternLabel.append(pattern);
+      const directionLabel = element("label", "console-field layer-direction-field");
+      directionLabel.append(element("span", "", "Bar direction"));
+      const direction = document.createElement("select");
+      direction.dataset.layerField = "direction";
+      [["top-to-bottom", "Top to bottom"], ["bottom-to-top", "Bottom to top"], ["left-to-right", "Left to right"], ["right-to-left", "Right to left"]].forEach(([value, label]) => direction.add(new Option(label, value)));
+      direction.value = ["top-to-bottom", "bottom-to-top", "left-to-right", "right-to-left"].includes(layer.direction) ? layer.direction : "top-to-bottom";
+      directionLabel.hidden = pattern.value !== "bar-sweep";
+      directionLabel.append(direction);
       const colorLabel = element("label", "console-field layer-color-field");
       colorLabel.append(element("span", "", "Colour"));
       const color = document.createElement("input");
@@ -557,7 +1130,8 @@
         controls.append(field);
       });
       const handleLayerEdit = () => { syncProgrammerFromInputs(); scheduleProgrammerApply(); };
-      pattern.addEventListener("change", handleLayerEdit);
+      pattern.addEventListener("change", () => { directionLabel.hidden = pattern.value !== "bar-sweep"; handleLayerEdit(); });
+      direction.addEventListener("change", handleLayerEdit);
       color.addEventListener("input", handleLayerEdit);
       remove.addEventListener("click", () => {
         state.programmer.layers = readVisualLayers().filter((item) => item.id !== card.dataset.layerId);
@@ -565,14 +1139,14 @@
         syncProgrammerFromInputs();
         scheduleProgrammerApply();
       });
-      card.append(heading, patternLabel, colorLabel, controls);
+      card.append(heading, patternLabel, directionLabel, colorLabel, controls);
       root.append(card);
     });
   }
   function addVisualLayer() {
     const layers = readVisualLayers();
     if (layers.length >= 8) return;
-    layers.push({ id: "layer-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6), pattern: "snowflakes", color: "#EAF8FF", opacity: 68, density: 30, size: 48, speed: 35 });
+    layers.push({ id: "layer-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6), pattern: "snowflakes", direction: "top-to-bottom", color: "#EAF8FF", opacity: 68, density: 30, size: 48, speed: 35 });
     renderVisualLayers(layers);
     syncProgrammerFromInputs();
     scheduleProgrammerApply();
@@ -613,13 +1187,6 @@
       document.addEventListener("pointercancel", onCancel, { once: true });
     });
   }
-  function setMasterLayout(layout) {
-    const supported = ["compact", "standard", "large"];
-    state.masterLayout = supported.includes(layout) ? layout : "standard";
-    $("#master-layout").value = state.masterLayout;
-    $("#master-deck").dataset.layout = state.masterLayout;
-    try { window.localStorage.setItem("webglow.master-layout", state.masterLayout); } catch {}
-  }
   function setMasterWheelControl(enabled) {
     state.masterWheelControl = Boolean(enabled);
     $("#master-wheel-control").checked = state.masterWheelControl;
@@ -631,14 +1198,50 @@
     updateFaderOutput($("#fade-master"), $("#fade-master-output"), "%");
     $("#header-grand-master").value = $("#grand-master").value;
     updateFaderOutput($("#header-grand-master"), $("#header-grand-master-output"), "%");
+    const footerSummary = $("#footer-master-summary");
+    const grand = $("#grand-master").value;
+    const rate = $("#rate-master").value;
+    const fade = $("#fade-master").value;
+    footerSummary.textContent = `G ${grand}% · R ${rate}% · F ${fade}%`;
+    footerSummary.title = `Grand ${grand}% · Rate ${rate}% · Fade ${fade}%`;
+    footerSummary.setAttribute("aria-label", `Grand ${grand} percent, rate ${rate} percent, fade ${fade} percent`);
     updateCommandLine();
+  }
+  function setFooterPlaybackOpen(open) {
+    const panel = $("#footer-playback-panel");
+    const toggle = $("#footer-playback-toggle");
+    panel.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.title = open ? "Close Masters Playback" : "Open Masters Playback";
   }
   function setMasterValues(values) {
     Object.entries(values).forEach(([id, value]) => { $("#" + id).value = String(value); });
     syncMasters();
   }
+  function restoreProgramFadePreference() {
+    try {
+      const saved = window.localStorage.getItem("webglow.program-fade-ms");
+      if (saved === null) return;
+      const fadeMs = Number(saved);
+      if (!Number.isFinite(fadeMs) || fadeMs < 0 || fadeMs > 60_000) return;
+      const select = $("#program-fade");
+      const value = String(Math.round(fadeMs));
+      if (![...select.options].some((option) => option.value === value)) {
+        select.add(new Option((Number(value) / 1000) + " s", value));
+      }
+      select.value = value;
+      state.programmer.fadeMs = Number(value);
+    } catch {}
+  }
+  function persistProgramFadePreference() {
+    try {
+      const fadeMs = Number($("#program-fade").value);
+      if (Number.isFinite(fadeMs) && fadeMs >= 0 && fadeMs <= 60_000) {
+        window.localStorage.setItem("webglow.program-fade-ms", String(Math.round(fadeMs)));
+      }
+    } catch {}
+  }
   function restoreMasterPreferences() {
-    try { setMasterLayout(window.localStorage.getItem("webglow.master-layout") || "standard"); } catch { setMasterLayout("standard"); }
     try { setMasterWheelControl(window.localStorage.getItem("webglow.master-wheel-control") === "true"); } catch { setMasterWheelControl(false); }
     try {
       const division = window.localStorage.getItem("webglow.tap-division");
@@ -674,17 +1277,27 @@
   }
   function updateCommandLine() {
     const target = selectedLights();
-    const fixtureText = state.programmerGuestTarget
-      ? "Audience guests"
-      : state.selected.size
-      ? target.map((light) => String(state.lights.indexOf(light) + 1)).join(" + ")
-      : "All";
+    const hasExplicitTarget = hasExplicitProgrammerTarget();
+    const physicalTargets = target.filter((light) => !light.guest);
+    const phoneTargets = target.filter((light) => light.guest);
+    const fixtureLabel = physicalTargets.length
+      ? physicalTargets.map((light) => String(light.fixtureNumber || state.lights.filter((candidate) => !candidate.guest).indexOf(light) + 1)).join(" + ")
+      : "";
+    const phoneLabel = state.programmerGuestTarget
+      ? "Phone screens · " + (state.programmerGuestSection || "All joined")
+      : phoneTargets.length ? phoneTargets.length + " selected phone" + (phoneTargets.length === 1 ? "" : "s") : "";
+    const fixtureText = !hasExplicitTarget ? "All" : [fixtureLabel, phoneLabel].filter(Boolean).join(" + ") || "Selected targets";
     $("#command-line").textContent =
       "Fixture " + fixtureText + "  @ " + state.programmer.brightness + "  " +
       state.programmer.color + "  " + state.programmer.pattern + "  Fade " + (effectiveProgrammer().fadeMs / 1000) + "s";
-    $("#programmer-target").textContent = state.programmerGuestTarget
-      ? "Audience guests · " + target.length + " joined"
-      : state.selected.size ? state.selected.size + " selected" : "All fixtures";
+    const targetSummary = [
+      physicalTargets.length ? physicalTargets.length + " fixture" + (physicalTargets.length === 1 ? "" : "s") : "",
+      phoneLabel ? phoneTargets.length + " joined" : "",
+    ].filter(Boolean).join(" + ");
+    $("#programmer-target").textContent = !hasExplicitTarget
+      ? "All fixtures"
+      : targetSummary || (state.programmerGuestSection || "Joined phones") + " · waiting";
+    $("#footer-programmer-target").textContent = $("#programmer-target").textContent;
   }
   function renderFixtureGroupControls() {
     const pool = $("#fixture-group-pool");
@@ -695,8 +1308,14 @@
     pool.replaceChildren();
     groups.forEach((group, index) => {
       const entry = element("div", "fixture-group-entry");
+      entry.dataset.groupId = group.id;
+      entry.dataset.contextResource = "fixture-group";
+      entry.dataset.resourceId = group.id;
+      entry.title = "Right-click to show API calls, rename, or delete this group";
       const groupButton = button("", "fixture-group-slot");
-      const fixtureCount = group.fixtureIds.length;
+    const physicalIds = new Set(state.lights.filter((light) => !light.guest).map((light) => light.id));
+    const physicalFixtureIds = group.fixtureIds.filter((id) => physicalIds.has(id));
+    const fixtureCount = physicalFixtureIds.length;
       groupButton.setAttribute("aria-label", group.name + ", " + fixtureCount + " fixtures. Select group.");
       groupButton.setAttribute("aria-pressed", String(group.id === existingId));
       groupButton.title = "Select " + group.name;
@@ -706,16 +1325,23 @@
         element("small", "", fixtureCount + " fixture" + (fixtureCount === 1 ? "" : "s")),
       );
       groupButton.addEventListener("click", () => chooseFixtureGroup(group.id));
-      entry.append(groupButton, apiCallControl(
+      const apiControl = apiCallControl(
         "Group · " + group.name,
         "POST",
         "/fixture-groups/" + encodeURIComponent(group.id) + "/go",
         { state: { on: false, fadeMs: 500 } },
         [
           { label: "Increase dimmer by 10%", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/dimmer", body: { action: "increase", percent: 10 } },
+          { label: "Decrease dimmer by 10%", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/dimmer", body: { action: "decrease", percent: 10 } },
+          { label: "Toggle off / restore previous level", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/dimmer", body: { action: "toggle" } },
           { label: "Set RGB colour", method: "POST", path: "/fixture-groups/" + encodeURIComponent(group.id) + "/go", body: { state: { color: [0, 0, 0] } } },
         ],
-      ));
+      );
+      const remove = button("Delete", "console-button danger-button");
+      remove.hidden = true;
+      remove.dataset.contextDelete = "true";
+      remove.addEventListener("click", () => { void deleteFixtureGroup(group); });
+      entry.append(groupButton, apiControl, remove);
       pool.append(entry);
     });
     $("#fixture-group-empty").hidden = groups.length > 0;
@@ -726,8 +1352,6 @@
     $("#fixture-group-on").disabled = !selected || !selected.fixtureIds.length;
     $("#fixture-group-off").disabled = !selected || !selected.fixtureIds.length;
     $("#update-fixture-group").disabled = !selected || !state.selected.size;
-    $("#rename-fixture-group").disabled = !selected;
-    $("#delete-fixture-group").disabled = !selected;
   }
   function setCueTargetControls() {
     const target = $("#cue-target-mode").value;
@@ -735,121 +1359,544 @@
       ? "Scale effects across selected fixtures"
       : "Re-scale effects as guests join or leave";
   }
-  function renderFixtureGrid() {
-    const grid = $("#fixture-grid");
-    grid.replaceChildren();
-    $("#fixture-empty").hidden = state.lights.length > 0;
-    $("#fixture-count").textContent = state.lights.length + " fixture" + (state.lights.length === 1 ? "" : "s");
-    renderFixtureGroupControls();
+  function orderedConfiguredLights(lights) {
     const mode = state.settings.fixtureSortMode || "id";
-    const sectionOrder = new Map((state.settings.seatSections || ["Left", "Center", "Right"]).map((section, index) => [section.toLocaleLowerCase(), index]));
     const customOrder = new Map((state.settings.fixtureOrder || []).map((id, index) => [id, index]));
-    const lights = [...state.lights].sort((left, right) => {
-      if (mode === "seat") {
-        const leftRank = sectionOrder.get((left.guest?.section || "").toLocaleLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-        const rightRank = sectionOrder.get((right.guest?.section || "").toLocaleLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-        if (leftRank !== rightRank) return leftRank - rightRank;
-      } else if (mode === "custom") {
+    return [...lights].sort((left, right) => {
+      if (mode === "custom") {
         const leftRank = customOrder.get(left.id) ?? Number.MAX_SAFE_INTEGER;
         const rightRank = customOrder.get(right.id) ?? Number.MAX_SAFE_INTEGER;
         if (leftRank !== rightRank) return leftRank - rightRank;
       }
+      if (mode === "seat" && left.fixtureNumber !== right.fixtureNumber) return (left.fixtureNumber ?? Number.MAX_SAFE_INTEGER) - (right.fixtureNumber ?? Number.MAX_SAFE_INTEGER);
       return left.id.localeCompare(right.id, undefined, { numeric: true, sensitivity: "base" });
     });
-    $("#fixture-sort-hint").textContent = mode === "seat"
-      ? "Fixtures follow the configured audience sections; unassigned fixtures are listed last."
-      : mode === "custom" ? "Drag a fixture tile to change its position. Custom order is saved to server settings." : "Fixtures are sorted by fixture ID.";
-    lights.forEach((light, index) => {
-      const item = element("div", "fixture-item");
-      item.dataset.fixtureId = light.id;
-      item.draggable = mode === "custom";
-      const fixture = button("", "fixture-button" + (state.selected.has(light.id) ? " selected" : ""));
-      fixture.style.setProperty("--fixture-colour", light.state.color);
-      fixture.dataset.fixtureKind = light.kind || "display";
-      fixture.setAttribute("aria-pressed", String(state.selected.has(light.id)));
-      const number = element("strong", "fixture-number", String(light.fixtureNumber || index + 1));
-      const label = element("span", "", light.name);
-      const outputLabel = light.kind === "wled" ? "WLED · " + light.wled?.url : light.kind === "dmx" ? "DMX · " + (light.dmx?.profileId || "profile") + " @ " + light.dmx?.startAddress : light.id;
-      const id = element("small", "", outputLabel + " · " + (light.state.on ? light.state.pattern + " · " + Math.round(light.state.brightness) + "%" : "Off"));
-      const preview = element("span", "fixture-live-preview pattern-" + light.state.pattern + (light.state.on ? "" : " is-off"));
-      const palette = Array.isArray(light.state.colors) ? light.state.colors : [];
-      preview.style.setProperty("--fixture-colour", palette[0] || light.state.color || "#000000");
-      if (palette[1]) preview.style.setProperty("--fixture-colour-two", palette[1]);
-      if (palette[2]) preview.style.setProperty("--fixture-colour-three", palette[2]);
-      preview.style.setProperty("--fixture-level", String(light.state.brightness / 100));
-      preview.title = light.state.on ? light.state.pattern + " · " + Math.round(light.state.brightness) + "%" : "Output off";
-      fixture.append(number, label, id, preview);
-      fixture.addEventListener("click", () => {
-        if (state.justDraggedFixture) { state.justDraggedFixture = false; return; }
-        if (state.programmerGuestTarget) state.selected.clear();
+  }
+  function nextFixturePlacement(index, canvas = $("#fixture-page-canvas")) {
+    const width = canvas?.clientWidth || canvas?.parentElement?.clientWidth || 700;
+    const columns = Math.max(2, Math.min(6, Math.floor(width / 190)));
+    const cellWidth = 100 / columns;
+    return { x: Math.round((index % columns) * cellWidth), y: Math.floor(index / columns) * 140, width: Math.max(12, Math.round(cellWidth - 3)), height: 116 };
+  }
+  function fixturePagesFor(lights) {
+    if (Array.isArray(state.settings.fixturePages) && state.settings.fixturePages.length) {
+      const configuredIds = new Set(lights.map((light) => light.id));
+      return state.settings.fixturePages.map((page) => ({ ...page, placements: page.placements.filter((placement) => configuredIds.has(placement.fixtureId)).map((placement) => ({ ...placement })) }));
+    }
+    return [{ id: "page-main", name: "Page 1", placements: orderedConfiguredLights(lights).map((light, index) => ({ fixtureId: light.id, ...nextFixturePlacement(index) })) }];
+  }
+  function fixtureApiRequests(light) {
+    const lightPath = "/lights/" + encodeURIComponent(light.id);
+    const capabilities = lightCapabilities(light);
+    const state = { on: light.state.on, brightness: light.state.brightness };
+    if (capabilities.color) state.color = light.state.color;
+    const examples = [
+        { label: "Increase dimmer by 10%", method: "POST", path: lightPath + "/dimmer", body: { action: "increase", percent: 10 } },
+        { label: "Decrease dimmer by 10%", method: "POST", path: lightPath + "/dimmer", body: { action: "decrease", percent: 10 } },
+        { label: "Toggle off / restore previous level", method: "POST", path: lightPath + "/dimmer", body: { action: "toggle" } },
+      ];
+    if (capabilities.color) examples.push({ label: "Set RGB colour", method: "PATCH", path: lightPath, body: { color: [0, 0, 0] } });
+    if (light.kind === "wled") examples.push(
+      { label: "List saved WLED presets and their names", method: "GET", path: lightPath + "/wled/presets" },
+      { label: "Trigger WLED preset 1", method: "POST", path: lightPath + "/wled/preset", body: { presetId: 1 } },
+      { label: "Turn preset off and return to Solid", method: "POST", path: lightPath + "/wled/preset", body: { presetId: null } },
+    );
+    return [{ method: "PATCH", path: lightPath, body: state }, ...examples];
+  }
+  function fixturePreview(light) {
+    const preview = element("span", "fixture-live-preview pattern-" + light.state.pattern + (light.state.on ? "" : " is-off"));
+    const palette = Array.isArray(light.state.colors) ? light.state.colors : [];
+    preview.style.setProperty("--fixture-colour", palette[0] || light.state.color || "#000000");
+    if (palette[1]) preview.style.setProperty("--fixture-colour-two", palette[1]);
+    if (palette[2]) preview.style.setProperty("--fixture-colour-three", palette[2]);
+    preview.style.setProperty("--fixture-level", String(light.state.brightness / 100));
+    preview.title = light.wledPreset ? `WLED preset ${light.wledPreset.id} · ${light.wledPreset.name}` : light.state.on ? light.state.pattern + " · " + Math.round(light.state.brightness) + "%" : "Output off";
+    return preview;
+  }
+  function createFixtureTile(light, index, options = {}) {
+    const kind = options.kind || "page";
+    const isGuest = kind === "guest";
+    const isLibrary = kind === "library";
+    const selected = isGuest
+      ? state.selectedGuestIds.has(light.id) || (state.programmerGuestTarget && state.settings.guestControlMode !== "scalable")
+      : state.selected.has(light.id);
+    const item = element("div", "fixture-item" + (isGuest ? " guest-fixture-item" : isLibrary ? " fixture-library-item" : " fixture-page-item"));
+    item.dataset.fixtureId = light.id;
+    item.dataset.fixtureKind = kind;
+    if (!isGuest) {
+      item.dataset.contextResource = "fixture";
+      item.dataset.resourceId = light.id;
+    }
+    const fixture = button("", "fixture-button" + (selected ? " selected" : ""));
+    fixture.style.setProperty("--fixture-colour", light.state.color);
+    fixture.dataset.fixtureKind = light.kind || "display";
+    fixture.setAttribute("aria-pressed", String(selected));
+    const number = element("strong", "fixture-number", String(light.fixtureNumber || index + 1));
+    const label = element("span", "", light.name);
+    const outputLabel = light.kind === "wled" ? "WLED · " + light.wled?.url
+      : light.kind === "dmx" ? "DMX · " + (light.dmx?.profileId || "profile") + " @ " + light.dmx?.startAddress
+        : light.kind === "artnet" ? "Art-Net · " + light.artnet?.address + " U" + light.artnet?.universe + " @ " + light.artnet?.startAddress
+          : light.id;
+    const output = element("small", "", outputLabel + " · " + (light.state.on ? light.state.pattern + " · " + Math.round(light.state.brightness) + "%" : "Off"));
+    fixture.append(number, label, output, fixturePreview(light));
+    if (!isLibrary) fixture.addEventListener("click", () => {
+      if (state.justDraggedFixture) { state.justDraggedFixture = false; return; }
+      if (isGuest) {
         state.programmerGuestTarget = false;
+        state.programmerGuestSection = null;
+        if (state.selectedGuestIds.has(light.id)) state.selectedGuestIds.delete(light.id);
+        else state.selectedGuestIds.add(light.id);
+      } else {
         if (state.selected.has(light.id)) state.selected.delete(light.id);
         else state.selected.add(light.id);
+      }
+      renderFixtureGrid();
+      updateCommandLine();
+    });
+    else fixture.addEventListener("click", () => { void addFixtureToPage(light.id, state.fixturePageId); });
+    item.append(fixture);
+    if (!isGuest) {
+      const grip = button("⠿", "fixture-drag-handle");
+      grip.title = "Drag to arrange this fixture";
+      grip.setAttribute("aria-label", "Drag " + light.name + " to arrange fixtures");
+      grip.addEventListener("pointerdown", (event) => beginFixtureDrag(event, item, light.id, kind, options.pageId));
+      item.append(grip);
+      if (!isLibrary) {
+        const resize = button("↘", "fixture-resize-handle");
+        resize.title = "Drag to resize this fixture tile";
+        resize.setAttribute("aria-label", "Resize " + light.name + " tile");
+        resize.addEventListener("pointerdown", (event) => beginFixtureResize(event, item, light.id, options.pageId));
+        item.append(resize);
+      }
+    }
+    if (isLibrary) {
+      const currentPage = fixturePagesFor(state.lights.filter((candidate) => !candidate.guest)).find((page) => page.id === state.fixturePageId);
+      const alreadyAdded = currentPage?.placements.some((placement) => placement.fixtureId === light.id) === true;
+      const add = button(alreadyAdded ? "On this page" : "＋ Add", "fixture-library-add");
+      add.disabled = alreadyAdded;
+      add.addEventListener("click", () => { if (!add.disabled) void addFixtureToPage(light.id, state.fixturePageId); });
+      item.append(add);
+    } else if (!isGuest) {
+      const remove = button("×", "fixture-page-remove");
+      remove.title = "Remove this fixture from the current page";
+      remove.setAttribute("aria-label", "Remove " + light.name + " from this page");
+      remove.addEventListener("click", (event) => { event.stopPropagation(); void removeFixtureFromPage(light.id, options.pageId); });
+      item.append(remove);
+    }
+    return item;
+  }
+  function beginFixtureDrag(startEvent, sourceItem, fixtureId, sourceKind, sourcePageId) {
+    if (startEvent.button !== 0 && startEvent.pointerType !== "touch" && startEvent.pointerType !== "pen") return;
+    startEvent.preventDefault();
+    const handle = startEvent.currentTarget;
+    const pointerId = startEvent.pointerId;
+    try { handle.setPointerCapture(pointerId); } catch {}
+    const startX = startEvent.clientX;
+    const startY = startEvent.clientY;
+    const sourceRect = sourceItem.getBoundingClientRect();
+    const canvas = $("#fixture-page-canvas");
+    const canvasRect = canvas.getBoundingClientRect();
+    const offsetX = startX - sourceRect.left;
+    const offsetY = startY - sourceRect.top;
+    const defaultPlacement = nextFixturePlacement(0, canvas);
+    const ghostWidth = sourceKind === "page" ? sourceRect.width : canvasRect.width * (defaultPlacement.width / 100);
+    const ghostHeight = sourceKind === "page" ? sourceRect.height : defaultPlacement.height;
+    let dragging = false;
+    let ghost = null;
+    let raf = 0;
+    let pendingEvent = null;
+    let hoveredTarget = null;
+    const clearDropTarget = () => {
+      canvas.classList.remove("fixture-drop-target");
+      document.querySelectorAll(".fixture-page-tab.fixture-drop-target").forEach((tab) => tab.classList.remove("fixture-drop-target"));
+      hoveredTarget = null;
+    };
+    const paintDrag = (event) => {
+      if (!ghost) {
+        ghost = element("div", "fixture-drag-ghost");
+        const preview = sourceItem.querySelector(".fixture-button")?.cloneNode(true);
+        if (preview) ghost.append(preview);
+        ghost.style.width = ghostWidth + "px";
+        ghost.style.height = ghostHeight + "px";
+        document.body.append(ghost);
+      }
+      ghost.style.transform = `translate3d(${event.clientX - offsetX}px, ${event.clientY - offsetY}px, 0)`;
+      const target = document.elementFromPoint(event.clientX, event.clientY);
+      const pageTab = target?.closest("[data-fixture-page-drop]");
+      const targetCanvas = target?.closest("#fixture-page-canvas");
+      const nextTarget = pageTab || targetCanvas || null;
+      if (hoveredTarget !== nextTarget) {
+        clearDropTarget();
+        hoveredTarget = nextTarget;
+        hoveredTarget?.classList.add("fixture-drop-target");
+      }
+    };
+    const cleanup = () => {
+      sourceItem.classList.remove("fixture-dragging");
+      ghost?.remove();
+      clearDropTarget();
+      if (raf) cancelAnimationFrame(raf);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onCancel);
+    };
+    const onMove = (event) => {
+      if (event.pointerId !== pointerId) return;
+      if (!dragging && Math.hypot(event.clientX - startX, event.clientY - startY) < 5) return;
+      dragging = true;
+      state.justDraggedFixture = true;
+      sourceItem.classList.add("fixture-dragging");
+      event.preventDefault();
+      pendingEvent = event;
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (pendingEvent) paintDrag(pendingEvent); });
+    };
+    const onEnd = (event) => {
+      if (event.pointerId !== pointerId) return;
+      if (dragging) paintDrag(event);
+      const target = dragging ? document.elementFromPoint(event.clientX, event.clientY) : null;
+      const pageTab = target?.closest("[data-fixture-page-drop]");
+      const targetCanvas = target?.closest("#fixture-page-canvas");
+      cleanup();
+      if (!dragging) return;
+      event.preventDefault();
+      if (pageTab) void addFixtureToPage(fixtureId, pageTab.dataset.fixturePageDrop);
+      else if (targetCanvas) {
+        const rect = targetCanvas.getBoundingClientRect();
+        const widthPercent = sourceKind === "page" ? (Number.parseFloat(sourceItem.style.getPropertyValue("--fixture-width")) || defaultPlacement.width) : defaultPlacement.width;
+        const height = sourceKind === "page" ? sourceRect.height : defaultPlacement.height;
+        const left = event.clientX - offsetX - rect.left;
+        const top = event.clientY - offsetY - rect.top;
+        const x = Math.max(0, Math.min(90, Math.round(left / (rect.width || 1) * 100)));
+        const y = Math.max(0, Math.min(20_000, Math.round(top)));
+        void placeFixtureOnPage(fixtureId, targetCanvas.dataset.pageId, { x, y, width: widthPercent, height }, sourceKind, sourcePageId);
+      }
+      window.setTimeout(() => { state.justDraggedFixture = false; }, 350);
+    };
+    const onCancel = () => { cleanup(); window.setTimeout(() => { state.justDraggedFixture = false; }, 350); };
+    document.addEventListener("pointermove", onMove, { passive: false });
+    document.addEventListener("pointerup", onEnd, { passive: false });
+    document.addEventListener("pointercancel", onCancel, { passive: true });
+  }
+  function beginFixtureResize(startEvent, item, fixtureId, pageId) {
+    if (startEvent.button !== 0 && startEvent.pointerType !== "touch" && startEvent.pointerType !== "pen") return;
+    startEvent.preventDefault();
+    startEvent.stopPropagation();
+    const handle = startEvent.currentTarget;
+    const pointerId = startEvent.pointerId;
+    try { handle.setPointerCapture(pointerId); } catch {}
+    const canvas = item.closest("#fixture-page-canvas");
+    if (!canvas) return;
+    const canvasWidth = canvas.clientWidth || 1;
+    const startRect = item.getBoundingClientRect();
+    const startX = startEvent.clientX;
+    const startY = startEvent.clientY;
+    const placement = {
+      x: Number.parseFloat(item.style.getPropertyValue("--fixture-x")) || 0,
+      width: Number.parseFloat(item.style.getPropertyValue("--fixture-width")) || startRect.width / canvasWidth * 100,
+      height: Number.parseFloat(item.style.getPropertyValue("--fixture-height")) || startRect.height,
+      y: Number.parseFloat(item.style.getPropertyValue("--fixture-y")) || 0,
+    };
+    let width = placement.width;
+    let height = placement.height;
+    let raf = 0;
+    let pendingEvent = null;
+    const updateCanvasHeight = () => {
+      const bottoms = [...canvas.querySelectorAll(".fixture-page-item")].map((tile) =>
+        (Number.parseFloat(tile.style.getPropertyValue("--fixture-y")) || 0) +
+        (Number.parseFloat(tile.style.getPropertyValue("--fixture-height")) || 116) + 20);
+      canvas.style.height = Math.max(300, ...bottoms) + "px";
+    };
+    const paintResize = (event) => {
+      width = Math.max(12, Math.min(100 - placement.x, placement.width + (event.clientX - startX) / canvasWidth * 100));
+      height = Math.max(80, Math.min(600, placement.height + event.clientY - startY));
+      item.style.setProperty("--fixture-width", width + "%");
+      item.style.setProperty("--fixture-height", height + "px");
+      updateCanvasHeight();
+    };
+    const cleanup = () => {
+      item.classList.remove("fixture-resizing");
+      if (raf) cancelAnimationFrame(raf);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onCancel);
+    };
+    const onMove = (event) => {
+      if (event.pointerId !== pointerId) return;
+      event.preventDefault();
+      state.justDraggedFixture = true;
+      item.classList.add("fixture-resizing");
+      pendingEvent = event;
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (pendingEvent) paintResize(pendingEvent); });
+    };
+    const onEnd = (event) => {
+      if (event.pointerId !== pointerId) return;
+      if (pendingEvent) paintResize(event);
+      cleanup();
+      const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+      const page = pages.find((candidate) => candidate.id === pageId);
+      const current = page?.placements.find((candidate) => candidate.fixtureId === fixtureId);
+      if (current) {
+        current.width = Math.round(width * 10) / 10;
+        current.height = Math.round(height);
+        current.x = Math.min(current.x, Math.max(0, 100 - current.width));
+        item.style.setProperty("--fixture-x", current.x + "%");
+        void persistFixturePages(pages, "Fixture tile resized.");
+      }
+      window.setTimeout(() => { state.justDraggedFixture = false; }, 350);
+    };
+    const onCancel = () => { cleanup(); renderFixtureGrid(); window.setTimeout(() => { state.justDraggedFixture = false; }, 350); };
+    document.addEventListener("pointermove", onMove, { passive: false });
+    document.addEventListener("pointerup", onEnd, { passive: false });
+    document.addEventListener("pointercancel", onCancel, { passive: true });
+  }
+  async function persistFixturePages(pages, successMessage = "Fixture page saved.") {
+    const previousPages = state.settings.fixturePages;
+    state.settings = { ...state.settings, fixturePages: pages };
+    if (!pages.some((page) => page.id === state.fixturePageId)) state.fixturePageId = pages[0]?.id || "";
+    renderFixtureGrid();
+    try {
+      const result = await api("/settings", { method: "PATCH", body: { fixturePages: pages } });
+      state.settings = { ...state.settings, ...result };
+      if (!pages.some((page) => page.id === state.fixturePageId)) state.fixturePageId = pages[0]?.id || "";
+      renderFixtureGrid();
+      notify(successMessage, "success");
+    } catch (error) {
+      state.settings = { ...state.settings, fixturePages: previousPages };
+      renderFixtureGrid();
+      handleError(error);
+    }
+  }
+  async function deleteFixturePage(pageId) {
+    const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+    if (pages.length <= 1) return;
+    const page = pages.find((candidate) => candidate.id === pageId);
+    if (!page || !window.confirm("Delete fixture page “" + page.name + "”? Its fixture arrangement will be removed; fixtures remain on other pages.")) return;
+    const remaining = pages.filter((candidate) => candidate.id !== page.id);
+    state.fixturePageId = remaining[0].id;
+    await persistFixturePages(remaining, "Fixture page deleted.");
+  }
+  async function addFixtureToPage(fixtureId, pageId) {
+    const lights = state.lights.filter((light) => !light.guest);
+    const pages = fixturePagesFor(lights);
+    const page = pages.find((candidate) => candidate.id === pageId);
+    if (!page || page.placements.some((placement) => placement.fixtureId === fixtureId)) return;
+    page.placements.push({ fixtureId, ...nextFixturePlacement(page.placements.length) });
+    await persistFixturePages(pages, "Fixture added to " + page.name + ".");
+  }
+  async function removeFixtureFromPage(fixtureId, pageId) {
+    const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+    const page = pages.find((candidate) => candidate.id === pageId);
+    if (!page) return;
+    page.placements = page.placements.filter((placement) => placement.fixtureId !== fixtureId);
+    await persistFixturePages(pages, "Fixture removed from this page.");
+  }
+  async function placeFixtureOnPage(fixtureId, pageId, placement, sourceKind, sourcePageId) {
+    const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+    const page = pages.find((candidate) => candidate.id === pageId);
+    if (!page) return;
+    const existing = page.placements.find((placement) => placement.fixtureId === fixtureId);
+    if (sourceKind === "library" && existing) return;
+    if (existing && sourcePageId !== pageId) return;
+    const savedPlacement = {
+      x: Math.max(0, Math.min(90, Math.round(Math.min(placement.x, 100 - placement.width)))),
+      y: Math.max(0, Math.min(20_000, Math.round(placement.y))),
+      width: Math.max(12, Math.min(100, Math.round(placement.width * 10) / 10)),
+      height: Math.max(80, Math.min(600, Math.round(placement.height))),
+    };
+    if (existing) Object.assign(existing, savedPlacement);
+    else page.placements.push({ fixtureId, ...savedPlacement });
+    await persistFixturePages(pages, existing ? "Fixture position saved." : "Fixture added to this page.");
+  }
+  function renderFixturePageTabs(pages, configuredLights) {
+    const tabs = $("#fixture-page-tabs");
+    tabs.replaceChildren();
+    pages.forEach((page) => {
+      const tab = button("", "fixture-page-tab" + (page.id === state.fixturePageId ? " active" : ""));
+      const count = page.placements.filter((placement) => configuredLights.some((light) => light.id === placement.fixtureId)).length;
+      tab.append(element("strong", "", page.name), element("small", "", count + " fixture" + (count === 1 ? "" : "s")));
+      tab.dataset.fixturePageDrop = page.id;
+      tab.dataset.pageId = page.id;
+      tab.dataset.contextResource = "fixture-page";
+      tab.dataset.resourceId = page.id;
+      tab.dataset.contextDelete = "fixture-page";
+      tab.title = "Right-click to rename or delete this page";
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(page.id === state.fixturePageId));
+      tab.addEventListener("click", () => {
+        if (state.justDraggedFixture) { state.justDraggedFixture = false; return; }
+        state.fixturePageId = page.id;
+        renderFixtureGrid();
+      });
+      tabs.append(tab);
+    });
+  }
+  function renderGuestFixtureSheet(guestLights) {
+    const root = $("#guest-fixture-grid");
+    const reusableVideos = new Map([...root.querySelectorAll("video.guest-preview-media[data-preview-key]")].map((video) => [video.dataset.previewKey, video]));
+    root.replaceChildren();
+    const mode = state.settings.guestControlMode || "individual";
+    root.classList.toggle("is-scalable", mode === "scalable");
+    $("#guest-fixture-count").textContent = guestLights.length + " joined";
+    $("#guest-fixture-empty").hidden = guestLights.length > 0;
+    $("#guest-control-hint").textContent = mode === "scalable"
+      ? "Scalable mode: choose a section or the separate All joined phones group. Each tile previews current phone content; combine it with physical fixtures by selecting both."
+      : "Select one or more joined phones to program them individually. These stay separate from the fixture sheet, but can be selected together with physical fixtures.";
+    if (mode === "individual") {
+      guestLights.forEach((light, index) => root.append(createFixtureTile(light, index, { kind: "guest" })));
+      reusableVideos.forEach((video) => { video.pause(); video.removeAttribute("src"); video.load(); });
+      return;
+    }
+    const sections = state.settings.seatSections || ["Left", "Centre", "Right"];
+    const targets = [...sections.map((section) => ({ section, title: section, all: false, lights: guestLights.filter((light) => light.guest?.section === section) })), { section: null, title: "All joined phones", all: true, lights: guestLights }];
+    targets.forEach((target) => {
+      const card = element("article", "guest-section-card" + (target.all ? " guest-all-phones-card" : ""));
+      card.dataset.guestTarget = target.all ? "all" : "section";
+      const representative = target.lights[0];
+      const output = representative?.state;
+      const select = button("", "guest-section-select" + (state.programmerGuestTarget && state.programmerGuestSection === target.section ? " selected" : ""));
+      select.setAttribute("aria-pressed", String(state.programmerGuestTarget && state.programmerGuestSection === target.section));
+      select.append(element("strong", "", target.title), element("small", "", target.lights.length + " phone" + (target.lights.length === 1 ? "" : "s")));
+      select.addEventListener("click", () => {
+        const alreadySelected = state.programmerGuestTarget && state.programmerGuestSection === target.section;
+        state.programmerGuestTarget = !alreadySelected;
+        state.programmerGuestSection = alreadySelected ? null : target.section;
         renderFixtureGrid();
         updateCommandLine();
       });
-      item.addEventListener("dragstart", (event) => {
-        if (event.target.closest(".fixture-order-control, .api-call-control")) { event.preventDefault(); return; }
-        state.draggingFixtureId = light.id;
-        state.justDraggedFixture = true;
-        event.dataTransfer?.setData("text/plain", light.id);
-        if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-      });
-      item.addEventListener("dragover", (event) => { if (mode === "custom") event.preventDefault(); });
-      item.addEventListener("drop", (event) => {
-        if (mode !== "custom") return;
-        event.preventDefault();
-        const sourceId = state.draggingFixtureId || event.dataTransfer?.getData("text/plain");
-        if (!sourceId || sourceId === light.id) return;
-        const reordered = [...lights];
-        const from = reordered.findIndex((candidate) => candidate.id === sourceId);
-        const to = reordered.findIndex((candidate) => candidate.id === light.id);
-        if (from < 0 || to < 0) return;
-        const [moved] = reordered.splice(from, 1);
-        reordered.splice(to, 0, moved);
-        void saveFixtureOrder(reordered.map((candidate) => candidate.id));
-      });
-      item.addEventListener("dragend", () => { state.draggingFixtureId = null; window.setTimeout(() => { state.justDraggedFixture = false; }, 250); });
-      item.append(fixture, apiCallControl(
-        "Fixture · " + light.name,
-        "PATCH",
-        "/lights/" + encodeURIComponent(light.id),
-        { on: light.state.on, brightness: light.state.brightness, color: light.state.color },
-        [
-          { label: "Increase dimmer by 10%", method: "POST", path: "/lights/" + encodeURIComponent(light.id) + "/dimmer", body: { action: "increase", percent: 10 } },
-          { label: "Set RGB colour", method: "PATCH", path: "/lights/" + encodeURIComponent(light.id), body: { color: [0, 0, 0] } },
-        ],
-      ));
-      if (mode === "custom") {
-        const controls = element("div", "fixture-order-controls");
-        const moveUp = button("↑", "fixture-order-control");
-        const moveDown = button("↓", "fixture-order-control");
-        moveUp.title = "Move fixture earlier";
-        moveDown.title = "Move fixture later";
-        moveUp.disabled = index === 0;
-        moveDown.disabled = index === lights.length - 1;
-        const move = (direction) => {
-          const reordered = [...lights];
-          const targetIndex = index + direction;
-          if (targetIndex < 0 || targetIndex >= reordered.length) return;
-          [reordered[index], reordered[targetIndex]] = [reordered[targetIndex], reordered[index]];
-          void saveFixtureOrder(reordered.map((candidate) => candidate.id));
-        };
-        moveUp.addEventListener("click", (event) => { event.stopPropagation(); move(-1); });
-        moveDown.addEventListener("click", (event) => { event.stopPropagation(); move(1); });
-        controls.append(moveUp, moveDown);
-        item.append(controls);
+      const preview = element("div", "guest-preview-window pattern-" + (output?.pattern || "solid") + (output?.on ? "" : " is-off"));
+      const palette = Array.isArray(output?.colors) ? output.colors : [];
+      preview.style.setProperty("--guest-preview-colour", palette[0] || output?.color || "#000000");
+      if (palette[1]) preview.style.setProperty("--guest-preview-colour-two", palette[1]);
+      if (output?.on && representative?.state.mediaUrl) {
+        if (representative.state.mediaKind === "video") {
+          const previewKey = (target.section || "all") + "::" + representative.state.mediaUrl;
+          const video = reusableVideos.get(previewKey) || document.createElement("video");
+          reusableVideos.delete(previewKey);
+          video.className = "guest-preview-media";
+          video.dataset.previewKey = previewKey;
+          if (video.src !== new URL(representative.state.mediaUrl, window.location.href).toString()) video.src = representative.state.mediaUrl;
+          video.muted = true;
+          video.loop = true;
+          video.autoplay = true;
+          video.playsInline = true;
+          preview.append(video);
+        } else {
+          const image = document.createElement("img");
+          image.className = "guest-preview-media";
+          image.src = representative.state.mediaUrl;
+          image.alt = "Current audience display media preview";
+          preview.append(image);
+        }
       }
-      grid.append(item);
+      const layerSummary = output?.layers?.length ? " · " + output.layers.map((layer) => layer.pattern === "bar-sweep" ? "moving bar" : layer.pattern).join(", ") : "";
+      const description = !representative ? "Waiting for a phone" : !output.on ? "Output off" : output.mediaUrl ? (output.mediaKind === "video" ? "Video" : "Image") + " · " + output.pattern + layerSummary : output.pattern + " · " + Math.round(output.brightness) + "%" + layerSummary;
+      preview.append(element("span", "guest-preview-title", representative?.name || "Preview"), element("small", "guest-preview-description", description));
+      card.append(select, preview);
+      if (target.lights.length) {
+        const ids = target.lights.map((light) => light.id);
+        card.append(apiCallControl("Phone screens · " + target.title, "POST", "/lights/batch", { ids, state: output ? { on: output.on, brightness: output.brightness, color: output.color } : { on: true }, direction: "forward" }, [
+          { label: "Increase dimmer by 10%", method: "POST", path: "/lights/dimmer", body: { ids, action: "increase", percent: 10 } },
+          { label: "Decrease dimmer by 10%", method: "POST", path: "/lights/dimmer", body: { ids, action: "decrease", percent: 10 } },
+          { label: "Toggle off / restore previous level", method: "POST", path: "/lights/dimmer", body: { ids, action: "toggle" } },
+          { label: "Set RGB colour", method: "POST", path: "/lights/batch", body: { ids, state: { color: [0, 0, 0] } } },
+        ]));
+      }
+      root.append(card);
     });
-    updateCommandLine();
+    reusableVideos.forEach((video) => { video.pause(); video.removeAttribute("src"); video.load(); });
   }
-  async function saveFixtureOrder(order) {
-    try {
-      const result = await api("/settings", { method: "PATCH", body: { fixtureOrder: order } });
-      state.settings = { ...state.settings, ...result };
-      renderFixtureGrid();
-    } catch (error) { handleError(error); }
+  function renderFixtureSelectionMacros() {
+    const root = $("#fixture-selection-macros");
+    if (!root) return;
+    root.replaceChildren();
+    const addMacro = (label, value, title) => {
+      const control = button(label, "console-button subtle-button");
+      control.dataset.selectionMacro = value;
+      control.title = title;
+      root.append(control);
+    };
+    addMacro("Odd", "odd", "Select odd-numbered physical fixtures; phone selection is unchanged.");
+    addMacro("Even", "even", "Select even-numbered physical fixtures; phone selection is unchanged.");
+    for (const groupCount of [2, 3, 4, 5]) {
+      for (let group = 1; group <= groupCount; group += 1) {
+        addMacro(`${group} of ${groupCount}`, `partition:${group}:${groupCount}`, `Select fixture positions ${group}, ${group + groupCount}, ${group + 2 * groupCount}, …; phone selection is unchanged.`);
+      }
+    }
+  }
+
+  function applyFixtureSelectionMacro(value) {
+    const allPhysical = orderedConfiguredLights(state.lights.filter((light) => !light.guest));
+    const selectedIds = state.selected;
+    const selectedPhysical = allPhysical.filter((light) => selectedIds.has(light.id));
+    const physical = selectedPhysical.length ? selectedPhysical : allPhysical;
+    if (!physical.length) {
+      notify("There are no physical fixtures to select.", "error");
+      return;
+    }
+    let selected;
+    if (value === "odd" || value === "even") {
+      const odd = value === "odd";
+      selected = physical.filter((light, index) => {
+        const fixtureNumber = Number.isInteger(light.fixtureNumber) ? light.fixtureNumber : index + 1;
+        return fixtureNumber % 2 === (odd ? 1 : 0);
+      });
+    } else {
+      const match = /^partition:(\d+):(\d+)$/.exec(value);
+      if (!match) return;
+      const group = Number(match[1]);
+      const groupCount = Number(match[2]);
+      selected = physical.filter((_, index) => index % groupCount === group - 1);
+    }
+    state.selected = new Set(selected.map((light) => light.id));
+    renderFixtureGrid();
+    updateCommandLine();
+    notify(`${selected.length} fixture${selected.length === 1 ? "" : "s"} selected from ${selectedPhysical.length ? "the current selection" : "all configured fixtures"} · joined-phone selection unchanged.`, "success");
+  }
+
+  function renderFixtureGrid() {
+    const grid = $("#fixture-grid");
+    const canvas = $("#fixture-page-canvas");
+    const library = $("#fixture-library");
+    const configuredLights = orderedConfiguredLights(state.lights.filter((light) => !light.guest));
+    const guestLights = state.lights.filter((light) => light.guest).sort((left, right) => (left.guest?.section || "").localeCompare(right.guest?.section || "") || left.name.localeCompare(right.name));
+    $("#fixture-empty").hidden = configuredLights.length > 0;
+    grid.hidden = configuredLights.length === 0;
+    $("#fixture-count").textContent = configuredLights.length + " fixture" + (configuredLights.length === 1 ? "" : "s");
+    $("#fixture-sort-hint").textContent = "Drag the grip to move a fixture, or drag its ↘ corner to resize it. Page layouts are saved as you go; phone joins are separate below.";
+    renderFixtureSelectionMacros();
+    renderFixtureGroupControls();
+    const pages = fixturePagesFor(configuredLights);
+    if (!pages.some((page) => page.id === state.fixturePageId)) state.fixturePageId = pages[0]?.id || "";
+    const page = pages.find((candidate) => candidate.id === state.fixturePageId);
+    renderFixturePageTabs(pages, configuredLights);
+    canvas.replaceChildren();
+    canvas.dataset.pageId = page?.id || "";
+    canvas.setAttribute("aria-label", (page?.name || "Fixture page") + " layout");
+    const members = new Set();
+    const pageLights = (page?.placements || []).flatMap((placement, index) => {
+      const light = configuredLights.find((candidate) => candidate.id === placement.fixtureId);
+      if (!light || members.has(light.id)) return [];
+      members.add(light.id);
+      const item = createFixtureTile(light, configuredLights.indexOf(light), { kind: "page", pageId: page.id });
+      const defaults = nextFixturePlacement(index, canvas);
+      const maxY = Math.max(0, Number(placement.y) || 0);
+      const width = Math.max(12, Math.min(100, Number(placement.width) || defaults.width));
+      const height = Math.max(80, Math.min(600, Number(placement.height) || defaults.height));
+      item.style.setProperty("--fixture-x", Math.max(0, Math.min(90, Number(placement.x) || 0)) + "%");
+      item.style.setProperty("--fixture-y", maxY + "px");
+      item.style.setProperty("--fixture-width", width + "%");
+      item.style.setProperty("--fixture-height", height + "px");
+      canvas.append(item);
+      return [maxY + height + 20];
+    });
+    const canvasHeight = Math.max(300, ...pageLights);
+    canvas.style.height = canvasHeight + "px";
+    library.replaceChildren();
+    configuredLights.forEach((light, index) => library.append(createFixtureTile(light, index, { kind: "library" })));
+    $("#fixture-library-details").hidden = configuredLights.length === 0;
+    renderGuestFixtureSheet(guestLights);
+    updateProgrammerCapabilities();
+    updateCommandLine();
   }
   const DMX_CHANNEL_FUNCTIONS = [["operation", "Operation mode"], ["red", "Red"], ["green", "Green"], ["blue", "Blue"], ["dimmer", "Dimmer"], ["speed", "Speed"], ["fixed", "Fixed value"]];
   function addDmxChannelRow(channel = {}, channelNumber = $("#dmx-profile-channels").children.length + 1) {
@@ -917,6 +1964,54 @@
       ["Universe", "512 channels"],
       ...(status?.lastError ? [["Last output issue", status.lastError]] : []),
     ]);
+    const artnet = state.artnetStatus;
+    const artnetSummary = $("#artnet-output-summary");
+    if (artnetSummary) {
+      artnetSummary.textContent = !artnet
+        ? "Art-Net status unavailable"
+        : !artnet.interfaceAvailable
+          ? "Selected network interface is not available"
+          : artnet.lastError
+            ? "Output issue · " + artnet.lastError
+            : artnet.configuredFixtures
+              ? artnet.packetsSent ? "UDP output active · fixture receipt is not confirmed" : "Ready · " + artnet.configuredFixtures + " fixture(s) configured"
+              : artnet.discoveryPacketsSent ? "Discovery packet(s) sent · no Art-Net fixtures configured" : "No Art-Net fixtures configured";
+      artnetSummary.dataset.tone = !artnet || !artnet.interfaceAvailable || artnet.lastError ? "error" : artnet.packetsSent ? "success" : "";
+    }
+    if (artnet) {
+      renderDetailList("#artnet-output-details", [
+        ["Selected interface", artnet.selectedInterface === "auto" ? "Automatic routing" : (artnet.selectedInterface + (artnet.interfaceAddress ? " · " + artnet.interfaceAddress : ""))],
+        ["Detected interfaces", (artnet.interfaces || []).length ? artnet.interfaces.map((item) => item.label).join(" · ") : "No active IPv4 interface detected"],
+        ["Art-Net fixtures", String(artnet.configuredFixtures)],
+        ["Destinations", String(artnet.destinations)],
+        ["ArtDmx packets sent", String(artnet.packetsSent)],
+        ...(artnet.lastPacketAt ? [["Last packet", new Date(artnet.lastPacketAt).toLocaleTimeString()]] : []),
+        ["ArtPoll discovery packets", String(artnet.discoveryPacketsSent || 0)],
+        ...(artnet.lastDiscoveryAt ? [["Last discovery", new Date(artnet.lastDiscoveryAt).toLocaleTimeString()]] : []),
+        ...(artnet.lastError ? [["Last output issue", artnet.lastError]] : []),
+      ]);
+      const interfaceSelect = $("#artnet-interface");
+      if (interfaceSelect) {
+        const selectedInterface = state.settings.artnetInterface || artnet.selectedInterface || "auto";
+        interfaceSelect.replaceChildren(new Option("Automatic routing", "auto"));
+        (artnet.interfaces || []).forEach((item) => interfaceSelect.append(new Option(item.label, item.name)));
+        if (selectedInterface !== "auto" && !(artnet.interfaces || []).some((item) => item.name === selectedInterface)) {
+          interfaceSelect.append(new Option("Unavailable · " + selectedInterface, selectedInterface));
+        }
+        interfaceSelect.value = selectedInterface;
+      }
+    }
+    const networkPermission = $("#permission-network-status");
+    if (networkPermission) {
+      networkPermission.textContent = artnet?.lastError
+        ? "Host network request failed · " + artnet.lastError
+        : artnet?.packetsSent
+          ? "Host sent Art-Net UDP packets · fixture receipt is not confirmed"
+          : artnet?.discoveryPacketsSent
+            ? "Art-Net discovery sent from host · local-network permission state cannot be read here"
+          : navigator.onLine ? "Portal online · host local-network access not yet tested" : "Browser is offline";
+      networkPermission.dataset.tone = artnet?.lastError ? "error" : (artnet?.packetsSent || artnet?.discoveryPacketsSent) ? "success" : navigator.onLine ? "" : "error";
+    }
     const select = $("#new-dmx-profile");
     const selected = select.value;
     select.replaceChildren();
@@ -936,6 +2031,10 @@
     list.replaceChildren();
     state.dmxProfiles.forEach((profile) => {
       const card = element("article", "dmx-profile-card");
+      if (!profile.builtIn) {
+        card.dataset.contextResource = "dmx-profile";
+        card.dataset.resourceId = profile.id;
+      }
       const header = element("div", "dmx-profile-card-head");
       const title = element("div");
       title.append(element("strong", "", profile.name), element("span", "", profile.channels.length + " channels" + (profile.builtIn ? " · built in" : " · custom")));
@@ -970,6 +2069,8 @@
           $("#dmx-profile-name").focus();
         });
         const remove = button("Delete", "console-button danger-button");
+        remove.hidden = true;
+        remove.dataset.contextDelete = "true";
         remove.addEventListener("click", async () => {
           if (!window.confirm("Delete DMX profile “" + profile.name + "”? It cannot be deleted while fixtures use it.")) return;
           try { await api("/dmx/profiles/" + encodeURIComponent(profile.id), { method: "DELETE" }); await loadDmxSetup(); notify("DMX profile deleted.", "success"); }
@@ -1034,18 +2135,68 @@
     } catch (error) { handleError(error); }
   }
   async function loadDmxSetup() {
-    const [profiles, status] = await Promise.all([api("/dmx/profiles"), api("/dmx/status")]);
+    const [profiles, status, artnetStatus] = await Promise.all([api("/dmx/profiles"), api("/dmx/status"), api("/artnet/status")]);
     state.dmxProfiles = profiles.profiles || [];
     state.dmxStatus = status;
+    state.artnetStatus = artnetStatus;
     renderDmxSetup();
     renderSetupLights();
   }
+  async function loadWledPresetChoices(lightId) {
+    const select = $("#wled-preset-select");
+    const status = $("#wled-preset-status");
+    select.replaceChildren(new Option("Loading saved presets…", ""));
+    $("#wled-preset-apply").disabled = true;
+    $("#wled-preset-off").disabled = true;
+    status.textContent = "Reading saved presets from WLED…";
+    try {
+      const result = await api("/lights/" + encodeURIComponent(lightId) + "/wled/presets");
+      const active = result.activePreset || null;
+      const index = state.lights.findIndex((candidate) => candidate.id === lightId);
+      if (index >= 0) state.lights[index] = { ...state.lights[index], wledPreset: active || undefined };
+      select.replaceChildren(new Option(result.presets?.length ? "Choose a preset" : "No saved presets", ""), ...(result.presets || []).map((preset) => new Option(`${preset.id} · ${preset.name}`, String(preset.id))));
+      if (active) select.value = String(active.id);
+      status.textContent = active ? `Active on WLED: preset ${active.id} · ${active.name}` : result.presets?.length ? `${result.presets.length} saved preset${result.presets.length === 1 ? "" : "s"} found on WLED.` : "No saved presets found on this WLED device.";
+      $("#wled-preset-apply").disabled = !result.presets?.length;
+      $("#wled-preset-off").disabled = !active;
+      renderFixtureGrid();
+      renderSetupLights();
+      return result;
+    } catch (error) {
+      status.textContent = error instanceof Error ? error.message : "Unable to read presets from WLED.";
+      handleError(error);
+      return null;
+    }
+  }
+
+  async function openWledPresetDialog(lightId, targetLightIds = [lightId]) {
+    const targets = [...new Set(targetLightIds)].map((id) => state.lights.find((candidate) => candidate.id === id)).filter((light) => light?.kind === "wled");
+    const initial = targets.find((candidate) => candidate.id === lightId) || targets[0];
+    if (!initial) return;
+    const dialog = $("#wled-preset-dialog");
+    const targetField = $("#wled-preset-target-field");
+    const targetSelect = $("#wled-preset-target");
+    targetField.hidden = targets.length <= 1;
+    targetSelect.replaceChildren(...targets.map((light) => new Option(light.name + (light.fixtureNumber ? " · #" + light.fixtureNumber : ""), light.id)));
+    targetSelect.value = initial.id;
+    dialog.dataset.lightId = initial.id;
+    $("#wled-preset-title").textContent = "WLED presets · " + initial.name;
+    $("#wled-preset-select").replaceChildren(new Option("Loading saved presets…", ""));
+    $("#wled-preset-apply").disabled = true;
+    $("#wled-preset-off").disabled = !initial.wledPreset;
+    dialog.showModal();
+    await loadWledPresetChoices(initial.id);
+  }
+
   function renderSetupLights() {
     const list = $("#setup-lights");
     list.replaceChildren();
-    $("#setup-empty").hidden = state.lights.length > 0;
-    state.lights.forEach((light, index) => {
+    const configuredLights = state.lights.filter((light) => !light.guest);
+    $("#setup-empty").hidden = configuredLights.length > 0;
+    configuredLights.forEach((light, index) => {
       const row = element("article", "setup-row console-setup-row");
+      row.dataset.contextResource = "fixture";
+      row.dataset.resourceId = light.id;
       const number = element("label", "fixture-number-field");
       number.append(element("span", "", "Fixture number"));
       const numberInput = document.createElement("input");
@@ -1065,12 +2216,21 @@
       const id = element("label");
       const isWled = light.kind === "wled";
       const isDmx = light.kind === "dmx";
-      id.append(element("span", "", isWled ? "WLED connection" : isDmx ? "DMX patch" : "Fixture ID"));
+      const isArtNet = light.kind === "artnet";
+      id.append(element("span", "", isWled ? "WLED URL" : isDmx ? "DMX patch" : isArtNet ? "Art-Net patch" : "Fixture ID"));
       const idInput = document.createElement("input");
-      const profile = state.dmxProfiles.find((item) => item.id === light.dmx?.profileId);
-      idInput.value = isWled ? light.wled?.url + " · Segment " + light.wled?.segment : isDmx ? (profile?.name || light.dmx?.profileId) + " · Address " + light.dmx?.startAddress + "–" + ((light.dmx?.startAddress || 1) + (profile?.channels.length || 1) - 1) : light.id;
+      const fixtureProfileId = isDmx ? light.dmx?.profileId : isArtNet ? light.artnet?.profileId : undefined;
+      const fixtureStartAddress = isDmx ? light.dmx?.startAddress : isArtNet ? light.artnet?.startAddress : undefined;
+      const profile = state.dmxProfiles.find((item) => item.id === fixtureProfileId);
+      idInput.value = isWled ? state.wledUrlDrafts.get(light.id) ?? light.wled?.url ?? ""
+        : isDmx || isArtNet ? (profile?.name || fixtureProfileId) + " · Address " + fixtureStartAddress + "–" + ((fixtureStartAddress || 1) + (profile?.channels.length || 1) - 1)
+          : light.id;
       id.append(idInput);
       let addressInput;
+      let artnetAddressInput;
+      let artnetUniverseInput;
+      let artnetStartInput;
+      const artnetFields = [];
       if (isDmx) {
         idInput.readOnly = true;
         addressInput = document.createElement("input");
@@ -1078,10 +2238,46 @@
         addressInput.inputMode = "numeric"; addressInput.value = String(light.dmx?.startAddress || 1);
         addressInput.setAttribute("aria-label", "DMX start address for " + light.name);
         id.append(element("span", "dmx-typed-address-label", "Start address"), addressInput);
-      } else if (isWled) idInput.readOnly = true;
+      } else if (isArtNet) {
+        idInput.readOnly = true;
+        const artnetAddressField = element("label");
+        artnetAddressField.append(element("span", "", "Fixture IPv4 address"));
+        artnetAddressInput = document.createElement("input");
+        artnetAddressInput.type = "text";
+        artnetAddressInput.inputMode = "decimal";
+        artnetAddressInput.autocomplete = "off";
+        artnetAddressInput.value = light.artnet?.address || "";
+        artnetAddressInput.setAttribute("aria-label", "Art-Net IPv4 address for " + light.name);
+        artnetAddressField.append(artnetAddressInput);
+        const artnetUniverseField = element("label");
+        artnetUniverseField.append(element("span", "", "Universe"));
+        artnetUniverseInput = document.createElement("input");
+        artnetUniverseInput.type = "number"; artnetUniverseInput.min = "0"; artnetUniverseInput.max = "32767"; artnetUniverseInput.step = "1";
+        artnetUniverseInput.inputMode = "numeric"; artnetUniverseInput.value = String(light.artnet?.universe ?? 0);
+        artnetUniverseInput.setAttribute("aria-label", "Art-Net universe for " + light.name);
+        artnetUniverseField.append(artnetUniverseInput);
+        const artnetStartField = element("label");
+        artnetStartField.append(element("span", "", "Channel start address"));
+        artnetStartInput = document.createElement("input");
+        artnetStartInput.type = "number"; artnetStartInput.min = "1"; artnetStartInput.max = "512"; artnetStartInput.step = "1";
+        artnetStartInput.inputMode = "numeric"; artnetStartInput.value = String(light.artnet?.startAddress || 1);
+        artnetStartInput.setAttribute("aria-label", "Art-Net channel start address for " + light.name);
+        artnetStartField.append(artnetStartInput);
+        artnetFields.push(artnetAddressField, artnetUniverseField, artnetStartField);
+        addressInput = artnetStartInput;
+      } else if (isWled) {
+        idInput.type = "url";
+        idInput.placeholder = "http://wled.local";
+        idInput.inputMode = "url";
+        idInput.autocomplete = "url";
+        idInput.addEventListener("input", () => state.wledUrlDrafts.set(light.id, idInput.value));
+        id.append(element("small", "wled-connection-note", "Segment " + (light.wled?.segment ?? 0) + " · Save stores this URL and tests it from the WebGlow service host."));
+      }
       const actions = element("div", "row-actions");
       const save = button("Save", "console-button subtle-button");
       const destroy = button("Delete", "console-button danger-button");
+      destroy.hidden = true;
+      destroy.dataset.contextDelete = "true";
       if (isDmx) {
         row.draggable = true;
         row.title = "Drag this fixture onto a channel in the patch table";
@@ -1096,25 +2292,45 @@
       save.addEventListener("click", async () => {
         try {
           let saved = light;
+          let outputWarning;
           if (isDmx && Number(addressInput.value) !== light.dmx?.startAddress) {
             const patched = await api("/lights/" + encodeURIComponent(light.id) + "/dmx-patch", { method: "PATCH", body: { ...light.dmx, startAddress: Number(addressInput.value) } });
             saved = patched.light;
+            outputWarning = patched.outputWarning;
+          } else if (isArtNet && (
+            artnetAddressInput.value.trim() !== light.artnet?.address ||
+            Number(artnetUniverseInput.value) !== light.artnet?.universe ||
+            Number(artnetStartInput.value) !== light.artnet?.startAddress
+          )) {
+            const patched = await api("/lights/" + encodeURIComponent(light.id) + "/artnet-patch", {
+              method: "PATCH",
+              body: { ...light.artnet, address: artnetAddressInput.value.trim(), universe: Number(artnetUniverseInput.value), startAddress: Number(artnetStartInput.value) },
+            });
+            saved = patched.light;
+            outputWarning = patched.outputWarning;
+          } else if (isWled && idInput.value.trim() !== light.wled?.url) {
+            const configured = await api("/lights/" + encodeURIComponent(light.id) + "/wled/config", { method: "PATCH", body: { url: idInput.value.trim(), segment: light.wled?.segment ?? 0 } });
+            saved = configured.light;
+            outputWarning = configured.outputWarning;
           }
           const updated = await api("/lights/" + encodeURIComponent(light.id), { method: "PATCH", body: { name: nameInput.value, fixtureNumber: Number(numberInput.value) } });
-          state.lights[state.lights.findIndex((candidate) => candidate.id === light.id)] = { ...saved, ...updated, ...(saved.dmx ? { dmx: saved.dmx } : {}) };
-          if (isDmx) renderDmxSetup();
+          state.lights[state.lights.findIndex((candidate) => candidate.id === light.id)] = { ...saved, ...updated, ...(saved.dmx ? { dmx: saved.dmx } : {}), ...(saved.artnet ? { artnet: saved.artnet } : {}) };
+          if (isWled) state.wledUrlDrafts.delete(light.id);
+          if (isDmx || isArtNet) { await loadDmxSetup(); }
           renderFixtureGrid();
           renderSetupLights();
-          notify("Fixture details saved. Its stable fixture ID is unchanged.", "success");
+          if (outputWarning) notify((isWled ? "WLED URL" : isArtNet ? "Art-Net patch" : "DMX patch") + " saved, but output failed: " + outputWarning, "error");
+          else notify("Fixture details saved. Its stable fixture ID is unchanged.", "success");
         } catch (error) { handleError(error); }
       });
       destroy.addEventListener("click", async () => {
         if (!window.confirm("Delete “" + light.name + "”? This only removes it from WebGlow.")) return;
         try {
           await api("/lights/" + encodeURIComponent(light.id), { method: "DELETE" });
+          state.wledUrlDrafts.delete(light.id);
           state.lights = state.lights.filter((candidate) => candidate.id !== light.id);
           state.selected.delete(light.id);
-          if (isDmx) { state.dmxPatchSignature = ""; renderDmxSetup(); }
+          if (isDmx || isArtNet) { state.dmxPatchSignature = ""; void loadDmxSetup().catch(handleError); }
           renderFixtureGrid();
           renderSetupLights();
           notify("Fixture deleted.", "success");
@@ -1123,6 +2339,9 @@
       actions.append(save);
       let displayUrlRow;
       if (isWled) {
+        const presets = button(light.wledPreset ? "Preset: " + light.wledPreset.name : "WLED presets", "console-button subtle-button");
+        presets.title = light.wledPreset ? `Active WLED preset ${light.wledPreset.id} · ${light.wledPreset.name}` : "Load and trigger saved presets from this WLED fixture";
+        presets.addEventListener("click", () => { void openWledPresetDialog(light.id); });
         const refresh = button("Refresh WLED", "console-button go-button");
         refresh.addEventListener("click", async () => {
           try {
@@ -1133,14 +2352,14 @@
             notify("WLED state refreshed.", "success");
           } catch (error) { handleError(error); }
         });
-        actions.append(refresh);
-      } else if (!isDmx) {
+        actions.append(presets, refresh);
+      } else if (!isDmx && !isArtNet) {
         const copy = button("Copy URL", "console-button go-button");
         const show = button("Show URL", "console-button subtle-button");
         const url = element("div", "display-url");
         const code = element("code", "", displayUrl(light.id));
         code.hidden = true;
-        copy.addEventListener("click", async () => { await copyText(displayUrl(light.id)); notify("Display URL copied.", "success"); });
+        copy.addEventListener("click", async () => { if (await copyText(displayUrl(light.id))) notify("Display URL copied.", "success"); });
         show.addEventListener("click", () => { code.hidden = !code.hidden; show.textContent = code.hidden ? "Show URL" : "Hide URL"; });
         actions.append(copy, show);
         displayUrlRow = url;
@@ -1159,7 +2378,7 @@
         actions.append(select);
       }
       actions.append(destroy);
-      row.append(number, name, id, actions);
+      row.append(number, name, id, ...artnetFields, actions);
       if (displayUrlRow) row.append(displayUrlRow);
       list.append(row);
     });
@@ -1176,14 +2395,18 @@
     const list = $("#cue-list");
     list.replaceChildren();
     const stack = state.stacks.find((candidate) => candidate.id === state.activeCueStackId) || state.stacks[0];
-    if (stack) state.activeCueStackId = stack.id;
+    state.activeCueStackId = stack?.id || null;
     const stackTabs = $("#cue-stack-tabs");
     stackTabs.replaceChildren();
     state.stacks.forEach((candidate) => {
       const tab = button("", "cue-stack-tab" + (candidate.id === state.activeCueStackId ? " active" : ""));
       tab.dataset.stackId = candidate.id;
+      tab.dataset.contextResource = "cue-stack";
+      tab.dataset.resourceId = candidate.id;
+      tab.dataset.contextDelete = "cue-stack";
       tab.draggable = state.stacks.length > 1;
       tab.setAttribute("aria-pressed", String(candidate.id === state.activeCueStackId));
+      tab.title = "Right-click for GO/Back API calls, rename, or delete this stack";
       const count = state.scenes.filter((scene) => scene.stackId === candidate.id).length;
       const grip = element("span", "reorder-grip", "⠿");
       grip.title = "Drag to reorder cue stacks";
@@ -1231,15 +2454,10 @@
       });
       stackTabs.append(tab);
     });
-    $("#cue-stack-title").textContent = stack?.name || "Main playback";
-    $("#cue-stack-name").value = stack?.name || "";
-    $("#rename-cue-stack").disabled = !stack;
-    $("#delete-cue-stack").disabled = !stack || stack.id === "main" || state.scenes.some((scene) => scene.stackId === stack.id);
-    const stackIndex = state.stacks.findIndex((candidate) => candidate.id === stack?.id);
-    $("#cue-stack-earlier").disabled = stackIndex <= 0;
-    $("#cue-stack-later").disabled = stackIndex < 0 || stackIndex >= state.stacks.length - 1;
+    $("#cue-stack-title").textContent = stack?.name || "No cue stack";
+    $("#cue-stack-name").value = "";
     const rank = new Map((stack?.cueOrder || []).map((id, index) => [id, index]));
-    const visibleScenes = state.scenes.filter((scene) => scene.stackId === (stack?.id || "main")).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || compareCueIds(left.id, right.id));
+    const visibleScenes = state.scenes.filter((scene) => stack && scene.stackId === stack.id).sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER) || compareCueIds(left.id, right.id));
     const knownCueIds = new Set(state.scenes.map((scene) => scene.id));
     state.selectedCueIds = new Set([...state.selectedCueIds].filter((id) => knownCueIds.has(id)));
     const moveTarget = $("#cue-move-target");
@@ -1248,8 +2466,13 @@
     updateCueSelectionControls();
     $("#cue-empty").hidden = visibleScenes.length > 0;
     $("#cue-empty").textContent = stack ? `The ${stack.name} stack is empty. Record a cue or update this stack from the programmer.` : "Create a cue stack to start programming.";
-    const active = state.scenes.find((scene) => scene.id === state.activeCueId);
-    $("#active-cue").textContent = active ? "Live " + active.id + " · " + active.name : "Standby";
+    $("#cue-go-next").disabled = !stack;
+    $("#cue-back").disabled = !stack;
+    const active = state.scenes.find((scene) => scene.id === state.footerActiveCueId);
+    $("#active-cue").textContent = active
+      ? (state.footerActiveCueReleased ? "Killed " : "Live ") + active.id + " · " + active.name
+      : "Standby";
+    $("#kill-active-cue").disabled = !active || state.cueReleaseInFlight;
     const followSelect = $("#cue-follow-id");
     const priorFollow = followSelect.value;
     followSelect.replaceChildren(new Option("None", ""), ...state.scenes.map((scene) => new Option(scene.id + " · " + scene.name, scene.id)));
@@ -1258,6 +2481,9 @@
       const row = element("article", "cue-row" + (scene.id === state.activeCueId ? " active" : "") + (state.selectedCueIds.has(scene.id) ? " selected" : ""));
       row.draggable = true;
       row.dataset.cueId = scene.id;
+      row.dataset.contextResource = "cue";
+      row.dataset.resourceId = scene.id;
+      row.title = "Right-click for API calls, FreeShow setup, rename, or delete";
       row.addEventListener("dragstart", (event) => {
         if (event.target.closest(".api-call-control")) { event.preventDefault(); return; }
         state.draggingCueId = scene.id;
@@ -1281,13 +2507,7 @@
           .then((result) => { state.stacks = state.stacks.map((item) => item.id === result.stack.id ? result.stack : item); renderCueList(); })
           .catch(handleError);
       });
-      const cueNumber = button(scene.id, "cue-number");
-      cueNumber.title = "Click to view the API URL for triggering this cue";
-      cueNumber.setAttribute("aria-label", "Show API trigger URL for cue " + scene.id);
-      cueNumber.addEventListener("click", (event) => {
-        if (state.justDraggedCue || event.target.closest?.(".reorder-grip")) return;
-        openCueApiModal(scene);
-      });
+      const cueNumber = element("span", "cue-number", scene.id);
       const fadeControl = element("label", "cue-fade-editor");
       fadeControl.title = "Default fade duration. Advanced per-attribute timings can override this value.";
       const fadeInput = document.createElement("input");
@@ -1338,6 +2558,8 @@
       const earlier = button("↑", "console-button subtle-button order-control");
       const later = button("↓", "console-button subtle-button order-control");
       const deleteCue = button("Delete", "console-button subtle-button");
+      deleteCue.hidden = true;
+      deleteCue.dataset.contextDelete = "true";
       earlier.title = "Move cue earlier in this stack";
       later.title = "Move cue later in this stack";
       const cueIndex = visibleScenes.findIndex((candidate) => candidate.id === scene.id);
@@ -1346,21 +2568,11 @@
       load.title = "Load this cue into the programmer for editing without changing live output";
       load.addEventListener("click", () => loadCueToProgrammer(scene));
       go.addEventListener("click", () => runCue(scene));
-      update.addEventListener("click", () => { void updateCue(scene); });
+      update.addEventListener("click", () => openCueUpdateDialog(scene));
       earlier.addEventListener("click", () => { void moveCueOrder(scene.id, -1); });
       later.addEventListener("click", () => { void moveCueOrder(scene.id, 1); });
       deleteCue.addEventListener("click", () => deleteCueById(scene.id));
       actions.append(selectCue, load, go, update, earlier, later, deleteCue);
-      actions.append(apiCallControl(
-        "Cue " + scene.id + " · " + scene.name,
-        "POST",
-        "/scenes/" + encodeURIComponent(scene.id) + "/go",
-        undefined,
-        [
-          { label: "GO next in " + (stack?.name || "Main"), method: "POST", path: "/cue-stacks/" + encodeURIComponent(scene.stackId || stack?.id || "main") + "/go" },
-          { label: "Back in " + (stack?.name || "Main"), method: "POST", path: "/cue-stacks/" + encodeURIComponent(scene.stackId || stack?.id || "main") + "/back" },
-        ],
-      ));
       row.append(actions);
       list.append(row);
     });
@@ -1371,7 +2583,7 @@
     $("#cue-selection-count").textContent = count ? count + " cue" + (count === 1 ? "" : "s") + " selected" : state.cueClipboard.length ? "Clipboard · " + state.cueClipboard.length + " cue" + (state.cueClipboard.length === 1 ? "" : "s") : "No cues selected";
     $("#cue-copy-selected").disabled = count === 0;
     $("#cue-duplicate-selected").disabled = count === 0;
-    $("#cue-paste-selected").disabled = state.cueClipboard.length === 0;
+    $("#cue-paste-selected").disabled = state.cueClipboard.length === 0 || !state.activeCueStackId;
     $("#cue-move-selected").disabled = count === 0 || !$("#cue-move-target").value || state.selectedCueIds.size === 0;
   }
   async function moveCueOrder(cueId, direction) {
@@ -1389,16 +2601,31 @@
       renderCueList();
     } catch (error) { handleError(error); }
   }
-  async function moveStackOrder(direction) {
-    const from = state.stacks.findIndex((stack) => stack.id === state.activeCueStackId);
-    const to = from + direction;
-    if (from < 0 || to < 0 || to >= state.stacks.length) return;
-    const ordered = [...state.stacks];
-    [ordered[from], ordered[to]] = [ordered[to], ordered[from]];
+  async function deleteCueStackById(stackId) {
+    const stack = state.stacks.find((item) => item.id === stackId);
+    if (!stack) return;
+    const cueIds = state.scenes.filter((scene) => scene.stackId === stack.id).map((scene) => scene.id);
+    const otherStacks = state.stacks.filter((candidate) => candidate.id !== stack.id);
+    const destination = stack.id === "main" || !otherStacks.length
+      ? stack.name + " · preserved cues"
+      : (otherStacks.find((candidate) => candidate.id === "main") || otherStacks[0]).name;
+    const detail = cueIds.length
+      ? ` Its ${cueIds.length} cue${cueIds.length === 1 ? "" : "s"} will be kept in “${destination}”.`
+      : "";
+    if (!window.confirm("Delete cue stack “" + stack.name + "”?" + detail)) return;
     try {
-      const result = await api("/cue-stacks/order", { method: "PUT", body: { stackIds: ordered.map((stack) => stack.id) } });
-      state.stacks = result.stacks;
+      await api("/cue-stacks/" + encodeURIComponent(stack.id), { method: "DELETE" });
+      await loadScenes();
+      const preservedCue = state.scenes.find((scene) => cueIds.includes(scene.id));
+      const preservedStack = preservedCue && state.stacks.find((candidate) => candidate.id === preservedCue.stackId);
+      try {
+        if (state.activeCueStackId) window.localStorage.setItem("webglow.active-cue-stack", state.activeCueStackId);
+        else window.localStorage.removeItem("webglow.active-cue-stack");
+      } catch {}
       renderCueList();
+      notify(preservedStack
+        ? `Cue stack deleted; its cues were kept in “${preservedStack.name}”.`
+        : `Cue stack “${stack.name}” deleted.`, "success");
     } catch (error) { handleError(error); }
   }
   function renderServerDetails(metrics) {
@@ -1488,22 +2715,52 @@
     if (typeof modal.showModal === "function") modal.showModal();
     else modal.setAttribute("open", "");
   }
-  function openCueApiModal(scene) {
-    const base = state.settings.publicBaseUrl || window.location.origin;
-    const url = new URL("/api/v1/scenes/" + encodeURIComponent(scene.id) + "/go", base).toString();
-    $("#cue-api-title").textContent = "Cue " + scene.id + " · " + scene.name;
-    $("#cue-api-url").value = url;
-    $("#cue-api-curl").value = "curl --request POST '" + url + "' --header 'Authorization: Bearer <YOUR_TOKEN>'";
+  function cueApiRequests(scene) {
+    const stackId = scene.stackId || "main";
+    return [
+      { label: `GO Cue ${scene.id}`, method: "POST", path: "/scenes/" + encodeURIComponent(scene.id) + "/go" },
+      { label: `GO Cue ${scene.id} with a 1 s fade override`, method: "POST", path: "/scenes/" + encodeURIComponent(scene.id) + "/go", body: { fadeMs: 1000 } },
+      { label: `Release Cue ${scene.id} with a fade`, method: "POST", path: "/scenes/" + encodeURIComponent(scene.id) + "/release", body: { fadeMs: scene.fadeOutMs ?? scene.state.fadeMs ?? 0 } },
+      { label: "GO next cue in " + (state.stacks.find((stack) => stack.id === stackId)?.name || "Main"), method: "POST", path: "/cue-stacks/" + encodeURIComponent(stackId) + "/go" },
+      { label: "Back to previous cue", method: "POST", path: "/cue-stacks/" + encodeURIComponent(stackId) + "/back" },
+    ];
+  }
+  function freeShowTokenPath() {
     const modal = $("#cue-api-modal");
-    modal.dataset.sceneId = scene.id;
+    const type = modal.dataset.resourceType;
+    const collection = type === "hit" ? "hits" : type === "sequence" ? "timecode/sequences" : type === "fader" ? "playback/faders" : "scenes";
+    return "/" + collection + "/" + encodeURIComponent(modal.dataset.resourceId || "") + "/trigger-token";
+  }
+  function freeShowResourceLabel() {
+    const type = $("#cue-api-modal").dataset.resourceType;
+    return type === "hit" ? "HIT" : type === "sequence" ? "song timeline" : type === "fader" ? "playback fader" : "cue";
+  }
+  function openFreeShowTriggerModal(type, item) {
+    const base = state.settings.publicBaseUrl || window.location.origin;
+    const path = type === "hit" ? "/api/v1/hits/" + encodeURIComponent(item.id) + "/trigger" : "/api/v1/";
+    const url = new URL(path, base).toString();
+    const label = type === "hit" ? "HIT" : type === "sequence" ? "Song timeline" : type === "fader" ? "Playback fader" : "Cue";
+    $("#cue-api-title").textContent = "FreeShow · " + label + " · " + item.name;
+    $("#cue-api-url").value = url;
+    const modal = $("#cue-api-modal");
+    modal.dataset.resourceType = type;
+    modal.dataset.resourceId = item.id;
+    $("#cue-api-instructions").textContent = type === "hit"
+      ? "Use this HIT-specific POST URL. In FreeShow, send triggerToken as a JSON message value; the key authorizes this HIT, which uses its saved hold, sweep, and fade-out timings."
+      : type === "sequence"
+        ? "Use this shared POST URL. In FreeShow, send triggerToken as a JSON message value to play this song timeline. Add positionMs (milliseconds) to start at a cue position inside the song, for example 42000 starts at 42 seconds. Events earlier than that position are skipped."
+        : type === "fader"
+          ? "Use this shared POST URL. In FreeShow, send triggerToken to address this fader. An optional action can be go, back, pause, resume, release, trigger, or intensity; fadeMs and master can be supplied when relevant."
+          : "Use this shared POST URL. In FreeShow, send triggerToken as a JSON message value to run this cue. You can also supply fadeMs in milliseconds to override the cue fade for this trigger.";
     $("#cue-trigger-key").value = "";
     $("#cue-trigger-key").type = "password";
     $("#load-cue-trigger-key").textContent = "Show current key";
     $("#copy-cue-trigger-key").disabled = true;
-    $("#cue-trigger-key-status").textContent = "No key loaded. Generate or show this cue's trigger key.";
+    $("#cue-trigger-key-status").textContent = "No key loaded. Generate or show this " + freeShowResourceLabel() + "'s trigger key.";
     if (typeof modal.showModal === "function") modal.showModal();
     else modal.setAttribute("open", "");
   }
+  function openCueApiModal(scene) { openFreeShowTriggerModal("cue", scene); }
   function closeCueApiModal() {
     $("#cue-api-modal").close();
     $("#cue-trigger-key").value = "";
@@ -1524,12 +2781,7 @@
     $("#load-cue-trigger-key").textContent = "Show current key";
   });
   $("#copy-cue-api-url").addEventListener("click", async () => {
-    await copyText($("#cue-api-url").value);
-    notify("Cue trigger URL copied.", "success");
-  });
-  $("#copy-cue-api-curl").addEventListener("click", async () => {
-    await copyText($("#cue-api-curl").value);
-    notify("Cue cURL command copied.", "success");
+    if (await copyText($("#cue-api-url").value)) notify("FreeShow trigger URL copied.", "success");
   });
   $("#load-cue-trigger-key").addEventListener("click", async () => {
     const input = $("#cue-trigger-key");
@@ -1539,50 +2791,49 @@
       return;
     }
     try {
-      const cueId = $("#cue-api-modal").dataset.sceneId;
-      const result = await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token");
+      const label = freeShowResourceLabel();
+      const result = await api(freeShowTokenPath());
       input.value = result.token || "";
       if (result.configured) {
         input.type = "text";
         $("#load-cue-trigger-key").textContent = "Hide key";
         $("#copy-cue-trigger-key").disabled = false;
-        $("#cue-trigger-key-status").textContent = "This key can trigger only this cue. Add it to a FreeShow message named triggerToken.";
+        $("#cue-trigger-key-status").textContent = "This key can trigger only this " + label + ". Add it to a FreeShow message named triggerToken.";
       } else {
         $("#copy-cue-trigger-key").disabled = true;
-        $("#cue-trigger-key-status").textContent = "No FreeShow trigger key is configured for this cue. Generate one below.";
+        $("#cue-trigger-key-status").textContent = "No FreeShow trigger key is configured for this " + label + ". Generate one below.";
       }
     } catch (error) { handleError(error); }
   });
   $("#generate-cue-trigger-key").addEventListener("click", async () => {
-    if (!window.confirm("Generate or rotate this cue's FreeShow key? The previous key will stop working.")) return;
+    const label = freeShowResourceLabel();
+    if (!window.confirm("Generate or rotate this " + label + "'s FreeShow key? The previous key will stop working.")) return;
     try {
-      const cueId = $("#cue-api-modal").dataset.sceneId;
-      const result = await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token", { method: "POST", body: {} });
+      const result = await api(freeShowTokenPath(), { method: "POST", body: {} });
       $("#cue-trigger-key").value = result.token;
       $("#cue-trigger-key").type = "text";
       $("#load-cue-trigger-key").textContent = "Hide key";
       $("#copy-cue-trigger-key").disabled = false;
       $("#cue-trigger-key-status").textContent = "Copy this key into FreeShow as the value of a message named triggerToken.";
-      notify("Cue-only FreeShow key generated.", "success");
+      notify(label + "-only FreeShow key generated.", "success");
     } catch (error) { handleError(error); }
   });
   $("#copy-cue-trigger-key").addEventListener("click", async () => {
     const token = $("#cue-trigger-key").value;
     if (!token) return;
-    await copyText(token);
-    notify("Cue-only FreeShow key copied.", "success");
+    if (await copyText(token)) notify("FreeShow trigger key copied.", "success");
   });
   $("#revoke-cue-trigger-key").addEventListener("click", async () => {
-    if (!window.confirm("Revoke this cue's FreeShow key? It will no longer trigger the cue.")) return;
+    const label = freeShowResourceLabel();
+    if (!window.confirm("Revoke this " + label + "'s FreeShow key? It will no longer trigger the item.")) return;
     try {
-      const cueId = $("#cue-api-modal").dataset.sceneId;
-      await api("/scenes/" + encodeURIComponent(cueId) + "/trigger-token", { method: "DELETE" });
+      await api(freeShowTokenPath(), { method: "DELETE" });
       $("#cue-trigger-key").value = "";
       $("#cue-trigger-key").type = "password";
       $("#load-cue-trigger-key").textContent = "Show current key";
       $("#copy-cue-trigger-key").disabled = true;
       $("#cue-trigger-key-status").textContent = "The FreeShow trigger key was revoked.";
-      notify("Cue-only FreeShow key revoked.", "success");
+      notify("FreeShow trigger key revoked.", "success");
     } catch (error) { handleError(error); }
   });
   $("#qr-modal-download").addEventListener("click", async () => {
@@ -1704,6 +2955,8 @@
     $("#apply-media").disabled = !state.mediaAssets.some((asset) => asset.id === state.selectedMediaId);
     state.mediaAssets.forEach((asset) => {
       const row = element("article", "media-card" + (asset.id === state.selectedMediaId ? " selected" : ""));
+      row.dataset.contextResource = "media";
+      row.dataset.resourceId = asset.id;
       const choose = button("", "media-select");
       choose.setAttribute("aria-pressed", String(asset.id === state.selectedMediaId));
       if (asset.kind === "image") {
@@ -1715,26 +2968,31 @@
         choose.append(element("span", "media-video-mark", asset.url.toLowerCase().endsWith(".webm") || asset.url.toLowerCase().endsWith(".mp4") ? "▶" : "GIF"));
       }
       const details = element("div", "media-card-details");
-      const label = asset.kind === "video" ? "Video loop" : asset.url.toLowerCase().endsWith(".gif") ? "Animated GIF" : "Still image";
-      details.append(element("b", "", label), element("span", "", formatBytes(asset.sizeBytes)));
-      const remove = button("Delete", "console-button subtle-button");
+      const label = asset.name || (asset.kind === "video" ? "Video loop" : asset.url.toLowerCase().endsWith(".gif") ? "Animated GIF" : "Still image");
+      details.append(element("b", "", label), element("span", "", (asset.builtIn ? "Built-in preset · " : "") + formatBytes(asset.sizeBytes)));
       choose.addEventListener("click", () => {
         state.selectedMediaId = asset.id;
         $("#program-media-status").textContent = label + " ready to add";
         renderMediaLibrary();
       });
-      remove.addEventListener("click", async () => {
-        if (!window.confirm("Delete this media file? Displays using it will no longer be able to load it.")) return;
-        try {
-          await api("/media/" + encodeURIComponent(asset.id), { method: "DELETE" });
-          state.mediaAssets = state.mediaAssets.filter((candidate) => candidate.id !== asset.id);
-          if (state.selectedMediaId === asset.id) state.selectedMediaId = null;
-          if (state.programmer.mediaUrl === asset.url) { state.programmer.mediaUrl = null; state.programmer.mediaKind = null; state.programmer.mediaTouched = true; }
-          renderMediaLibrary();
-          notify("Media deleted.", "success");
-        } catch (error) { handleError(error); }
-      });
-      row.append(choose, details, remove);
+      row.append(choose, details);
+      if (!asset.builtIn) {
+        const remove = button("Delete", "console-button subtle-button");
+        remove.hidden = true;
+        remove.dataset.contextDelete = "true";
+        remove.addEventListener("click", async () => {
+          if (!window.confirm("Delete this media file? Displays using it will no longer be able to load it.")) return;
+          try {
+            await api("/media/" + encodeURIComponent(asset.id), { method: "DELETE" });
+            state.mediaAssets = state.mediaAssets.filter((candidate) => candidate.id !== asset.id);
+            if (state.selectedMediaId === asset.id) state.selectedMediaId = null;
+            if (state.programmer.mediaUrl === asset.url) { state.programmer.mediaUrl = null; state.programmer.mediaKind = null; state.programmer.mediaTouched = true; }
+            renderMediaLibrary();
+            notify("Media deleted.", "success");
+          } catch (error) { handleError(error); }
+        });
+        row.append(remove);
+      }
       list.append(row);
     });
     if (!state.mediaAssets.length) list.append(element("p", "console-empty", "Upload a GIF, image, or silent video to build a media layer."));
@@ -1743,7 +3001,7 @@
       $("#program-media-opacity").value = String(state.programmer.mediaOpacity ?? 100);
       $("#program-media-opacity-output").textContent = $("#program-media-opacity").value + "%";
       const selected = state.mediaAssets.find((asset) => asset.id === state.selectedMediaId);
-      const label = (asset) => asset.kind === "video" ? "video loop" : asset.url.toLowerCase().endsWith(".gif") ? "animated GIF" : "still image";
+      const label = (asset) => asset.name || (asset.kind === "video" ? "video loop" : asset.url.toLowerCase().endsWith(".gif") ? "animated GIF" : "still image");
       $("#program-media-status").textContent = selected && selected.url !== state.programmer.mediaUrl
         ? "Selected · " + label(selected) + " ready to add"
         : current ? "Playing · " + label(current) : "A media layer is in the current look";
@@ -1805,11 +3063,17 @@
   }
   async function loadLights() {
     const [result, groupResult] = await Promise.all([api("/lights"), api("/fixture-groups")]);
+    const previousGuestIds = new Set(state.lights.filter((light) => light.guest).map((light) => light.id));
     state.lights = (result.lights || []).sort((left, right) => left.id.localeCompare(right.id));
     state.settings.fixtureGroups = groupResult.groups || [];
     const existing = new Set(state.lights.map((light) => light.id));
     state.selected = new Set([...state.selected].filter((id) => existing.has(id)));
+    state.selectedGuestIds = new Set([...state.selectedGuestIds].filter((id) => existing.has(id)));
     renderFixtureGrid();
+    const joinedGuests = state.lights.filter((light) => light.guest && !previousGuestIds.has(light.id));
+    if (joinedGuests.length && state.settings.guestControlMode === "scalable" && state.programmerGuestTarget && joinedGuests.some((light) => !state.programmerGuestSection || light.guest?.section === state.programmerGuestSection)) {
+      scheduleProgrammerApply();
+    }
     renderSetupLights();
     const signature = JSON.stringify(state.lights.filter((light) => light.kind === "dmx").map((light) => [light.id, light.name, light.fixtureNumber, light.dmx]));
     if (signature !== state.dmxPatchSignature) {
@@ -1820,16 +3084,50 @@
   async function loadScenes() {
     const result = await api("/scenes");
     state.scenes = result.scenes || [];
-    state.stacks = result.stacks || [{ id: "main", name: "Main", cueOrder: [] }];
+    state.stacks = result.stacks || [];
     try {
       const rememberedStack = window.localStorage.getItem("webglow.active-cue-stack");
-      state.activeCueStackId = state.stacks.some((stack) => stack.id === rememberedStack) ? rememberedStack : state.stacks[0]?.id || "main";
-    } catch { state.activeCueStackId = state.stacks[0]?.id || "main"; }
+      state.activeCueStackId = state.stacks.some((stack) => stack.id === rememberedStack) ? rememberedStack : state.stacks[0]?.id || null;
+    } catch { state.activeCueStackId = state.stacks[0]?.id || null; }
     try {
       const remembered = window.localStorage.getItem("webglow.active-cue");
       state.activeCueId = state.scenes.some((scene) => scene.id === remembered) ? remembered : null;
-    } catch { state.activeCueId = null; }
+      state.activeCueReleased = Boolean(state.activeCueId && window.localStorage.getItem("webglow.active-cue-released") === state.activeCueId);
+      state.footerActiveCueId = state.activeCueId;
+      state.footerActiveCueReleased = state.activeCueReleased;
+    } catch { state.activeCueId = null; state.activeCueReleased = false; state.footerActiveCueId = null; state.footerActiveCueReleased = false; }
     renderCueList();
+    void refreshCuePlayback();
+  }
+  async function refreshCuePlayback() {
+    try {
+      const playback = await api("/playback/state");
+      const activeCueByStack = playback.activeCueByStack || {};
+      const releasedCueByStack = playback.releasedCueByStack || {};
+      const activeId = state.scenes.some((scene) => scene.id === activeCueByStack[state.activeCueStackId])
+        ? activeCueByStack[state.activeCueStackId]
+        : null;
+      const released = Boolean(activeId && releasedCueByStack[state.activeCueStackId] === activeId);
+      const footerStackId = state.stacks.some((stack) => stack.id === playback.lastActiveCueStackId)
+        ? playback.lastActiveCueStackId
+        : state.activeCueStackId;
+      const footerId = state.scenes.some((scene) => scene.id === activeCueByStack[footerStackId])
+        ? activeCueByStack[footerStackId]
+        : null;
+      const footerReleased = Boolean(footerId && releasedCueByStack[footerStackId] === footerId);
+      if (state.activeCueId === activeId && state.activeCueReleased === released && state.footerActiveCueId === footerId && state.footerActiveCueReleased === footerReleased) return;
+      state.activeCueId = activeId;
+      state.activeCueReleased = released;
+      state.footerActiveCueId = footerId;
+      state.footerActiveCueReleased = footerReleased;
+      try {
+        if (activeId) window.localStorage.setItem("webglow.active-cue", activeId);
+        else window.localStorage.removeItem("webglow.active-cue");
+        if (released) window.localStorage.setItem("webglow.active-cue-released", activeId);
+        else window.localStorage.removeItem("webglow.active-cue-released");
+      } catch {}
+      renderCueList();
+    } catch {}
   }
   async function loadSettings() {
     state.settings = await api("/settings");
@@ -1842,7 +3140,8 @@
     $("#guest-inactivity-hours").value = String(state.settings.guestInactivityHours || 24);
     $("#guest-remember-hours").value = String(state.settings.guestRememberHours || 24);
     $("#auto-refresh-devices").checked = state.settings.autoRefreshDevices !== false;
-    $("#seat-sections").value = (state.settings.seatSections || ["Left", "Center", "Right"]).join("\n");
+    $("#seat-sections").value = (state.settings.seatSections || ["Left", "Centre", "Right"]).join("\n");
+    $("#guest-control-mode").value = state.settings.guestControlMode || "individual";
     $("#virtual-subsections-enabled").checked = state.settings.virtualSubsectionsEnabled === true;
     $("#virtual-subsections-count").value = String(state.settings.virtualSubsectionsCount || 3);
     $("#virtual-subsections-count-field").hidden = !$("#virtual-subsections-enabled").checked;
@@ -1920,16 +3219,41 @@
       void applyProgrammer(true);
     }, 65);
   }
+  function captureProgrammerBaseline() {
+    for (const light of selectedLights()) {
+      if (!state.programmerBaseline.has(light.id)) state.programmerBaseline.set(light.id, JSON.parse(JSON.stringify(light.state)));
+    }
+  }
+  function programmerRestorePatch(saved, fadeMs) {
+    return {
+      on: saved.on,
+      brightness: saved.brightness,
+      color: saved.color,
+      colors: Array.isArray(saved.colors) ? saved.colors : null,
+      colorTransition: saved.colorTransition || "snap",
+      colorTransitions: Array.isArray(saved.colorTransitions) ? saved.colorTransitions : null,
+      colorStepMs: saved.colorStepMs,
+      pattern: saved.pattern,
+      speed: saved.speed,
+      fadeMs,
+      phaseOffset: saved.phaseOffset,
+      mediaUrl: saved.mediaUrl || null,
+      mediaKind: saved.mediaKind || null,
+      mediaOpacity: saved.mediaOpacity ?? 100,
+      layers: Array.isArray(saved.layers) ? saved.layers : null,
+    };
+  }
   async function applyProgrammer(live = false) {
     syncProgrammerFromInputs();
+    captureProgrammerBaseline();
     if (state.liveApplyInFlight) {
       state.liveApplyQueued = true;
       return;
     }
     state.liveApplyInFlight = true;
     try {
-      if (state.programmerGuestTarget && !state.lights.some((light) => light.guest)) {
-        $("#live-programmer-status").textContent = "Waiting for audience guests";
+      if (state.programmerGuestTarget && !selectedLights().length) {
+        $("#live-programmer-status").textContent = state.programmerGuestSection ? "Waiting for phones in " + state.programmerGuestSection : "Waiting for audience guests";
         return;
       }
       const program = effectiveProgrammer();
@@ -1948,22 +3272,73 @@
     } catch (error) { $("#live-programmer-status").textContent = "Live output unavailable"; handleError(error); }
     finally {
       state.liveApplyInFlight = false;
-      if (state.liveApplyQueued) {
+      if (state.clearAfterApply) {
+        state.clearAfterApply = false;
+        state.liveApplyQueued = false;
+        void clearProgrammer();
+      } else if (state.liveApplyQueued) {
         state.liveApplyQueued = false;
         scheduleProgrammerApply();
       }
     }
   }
-  async function makeChase() {
-    syncProgrammerFromInputs();
-    if (state.programmerGuestTarget && !state.lights.some((light) => light.guest)) {
-      notify("This programmer target is waiting for audience guests to join.", "error");
+  async function clearProgrammer() {
+    if (state.liveApplyTimer) window.clearTimeout(state.liveApplyTimer);
+    state.liveApplyTimer = null;
+    state.liveApplyQueued = false;
+    if (state.liveApplyInFlight) {
+      state.clearAfterApply = true;
+      $("#live-programmer-status").textContent = "Clear queued after current output…";
       return;
     }
+    state.clearAfterApply = false;
+    const knownIds = new Set(state.lights.map((light) => light.id));
+    const snapshots = [...state.programmerBaseline.entries()].filter(([id]) => knownIds.has(id));
+    state.programmerGuestTarget = false;
+    state.programmerGuestSection = null;
+    state.selectedGuestIds.clear();
+    state.selected.clear();
+    setProgrammerInputs({});
+    $("#program-direction").value = "forward";
+    renderFixtureGrid();
+    updateCommandLine();
+    try {
+      if (snapshots.length) {
+        $("#live-programmer-status").textContent = "Clearing programmer to previous output…";
+        const fadeMs = effectiveProgrammer().fadeMs;
+        const restoredLights = await Promise.all(snapshots.map(async ([id, saved]) =>
+          api("/lights/" + encodeURIComponent(id), { method: "PATCH", body: programmerRestorePatch(saved, fadeMs) })));
+        const restoredById = new Map(restoredLights.map((light) => [light.id, light]));
+        state.lights = state.lights.map((light) => restoredById.get(light.id) || light);
+        state.programmerBaseline.clear();
+        renderFixtureGrid();
+        renderSetupLights();
+      } else {
+        state.programmerBaseline.clear();
+      }
+      const active = state.scenes.find((scene) => scene.id === state.activeCueId);
+      const summary = active
+        ? state.activeCueReleased ? "Programmer cleared · Cue " + active.id + " remains killed" : "Programmer cleared · restored Cue " + active.id
+        : "Programmer cleared · restored previous live output";
+      $("#live-programmer-status").textContent = snapshots.length ? summary : "Programmer clear · no unrecorded output to restore";
+      setStatus(summary, "success");
+      notify(snapshots.length ? summary + "." : "Programmer cleared; output was already at its stored look.", "success");
+    } catch (error) {
+      $("#live-programmer-status").textContent = "Clear failed · retry Clear";
+      handleError(error);
+    }
+  }
+  async function makeChase() {
+    syncProgrammerFromInputs();
+    if (state.programmerGuestTarget && !selectedLights().length) {
+      notify("This programmer target is waiting for phones to join.", "error");
+      return;
+    }
+    captureProgrammerBaseline();
     try {
       const program = effectiveProgrammer();
       const programmedTargets = targetIds();
-      const useBatch = program.pattern === "multi-chase" || Boolean(program.layers?.length) || state.programmer.mediaTouched;
+      const useBatch = program.pattern === "multi-chase" || program.pattern === "color-chase" || Boolean(program.layers?.length) || state.programmer.mediaTouched;
       const result = useBatch
         ? await api("/lights/batch", { method: "POST", body: { ids: programmedTargets, state: program, direction: $("#program-direction").value } })
         : await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } });
@@ -2035,9 +3410,7 @@
     if (groupId) state.selectedFixtureGroupId = groupId;
     const group = selectedFixtureGroup();
     if (!group) return;
-    $("#fixture-group-name").value = group.name;
-    const known = new Set(state.lights.map((light) => light.id));
-    state.programmerGuestTarget = false;
+    const known = new Set(state.lights.filter((light) => !light.guest).map((light) => light.id));
     state.selected = new Set(group.fixtureIds.filter((id) => known.has(id)));
     renderFixtureGrid();
     updateCommandLine();
@@ -2060,14 +3433,14 @@
   }
   async function saveFixtureGroup() {
     const name = $("#fixture-group-name").value.trim();
-    const fixtureIds = [...state.selected];
+    const fixtureIds = [...state.selected].filter((id) => state.lights.some((light) => light.id === id && !light.guest));
     if (!name) { notify("Enter a name for this fixture group.", "error"); return; }
     if (!fixtureIds.length) { notify("Select fixtures to save as a group.", "error"); return; }
     try {
       const result = await api("/fixture-groups", { method: "POST", body: { name, fixtureIds } });
       state.settings.fixtureGroups = [...(state.settings.fixtureGroups || []), result.group];
       state.selectedFixtureGroupId = result.group.id;
-      $("#fixture-group-name").value = result.group.name;
+      $("#fixture-group-name").value = "";
       renderFixtureGroupControls();
       notify("Fixture group “" + result.group.name + "” saved.", "success");
     } catch (error) { handleError(error); }
@@ -2075,31 +3448,19 @@
   async function persistFixtureGroupUpdate(group, changes, action) {
     const result = await api("/fixture-groups/" + encodeURIComponent(group.id), { method: "PATCH", body: changes });
     state.settings.fixtureGroups = (state.settings.fixtureGroups || []).map((candidate) => candidate.id === group.id ? result.group : candidate);
-    $("#fixture-group-name").value = result.group.name;
     renderFixtureGroupControls();
     notify("Fixture group “" + result.group.name + "” " + action + ".", "success");
   }
   async function updateFixtureGroup() {
     const group = selectedFixtureGroup();
     if (!group) { notify("Choose a fixture group to edit.", "error"); return; }
-    if (!state.selected.size) { notify("Select the fixtures that should belong to this group.", "error"); return; }
-    const name = $("#fixture-group-name").value.trim();
     try {
-      await persistFixtureGroupUpdate(group, { fixtureIds: [...state.selected], ...(name && name !== group.name ? { name } : {}) }, "updated");
+      const fixtureIds = [...state.selected].filter((id) => state.lights.some((light) => light.id === id && !light.guest));
+      if (!fixtureIds.length) { notify("Select configured fixtures; phone screens are managed separately.", "error"); return; }
+      await persistFixtureGroupUpdate(group, { fixtureIds }, "updated");
     } catch (error) { handleError(error); }
   }
-  async function renameFixtureGroup() {
-    const group = selectedFixtureGroup();
-    if (!group) { notify("Choose a fixture group to rename.", "error"); return; }
-    const name = $("#fixture-group-name").value.trim();
-    if (!name) { notify("Enter a name for this fixture group.", "error"); return; }
-    if (name === group.name) { notify("Group name is unchanged."); return; }
-    try {
-      await persistFixtureGroupUpdate(group, { name }, "renamed");
-    } catch (error) { handleError(error); }
-  }
-  async function deleteFixtureGroup() {
-    const group = selectedFixtureGroup();
+  async function deleteFixtureGroup(group = selectedFixtureGroup()) {
     if (!group || !window.confirm("Delete fixture group “" + group.name + "”?")) return;
     try {
       await api("/fixture-groups/" + encodeURIComponent(group.id), { method: "DELETE" });
@@ -2112,6 +3473,10 @@
   }
   async function recordCue() {
     syncProgrammerFromInputs();
+    if (!state.activeCueStackId || !state.stacks.some((stack) => stack.id === state.activeCueStackId)) {
+      notify("Create a cue stack before recording a cue.", "error");
+      return;
+    }
     const recordLive = $("#timecode-live-record").checked;
     if (recordLive && !state.timecodeConsole?.canRecordLiveCue()) {
       notify("Start song recording, or select a timeline, arm LTC, and wait for a locked signal.", "error");
@@ -2124,7 +3489,8 @@
       const name = $("#cue-name").value.trim();
       const targetMode = $("#cue-target-mode").value;
       const metadata = readCueMetadata(false);
-      if (targetMode === "selected" && !state.selected.size) {
+      const selectedTargets = selectedProgrammerIds();
+      if (targetMode === "selected" && !selectedTargets.length) {
         notify("Select fixtures, choose Audience guests, or choose All fixtures for a dynamic cue.", "error");
         return;
       }
@@ -2135,8 +3501,8 @@
           stackId: state.activeCueStackId,
           ...(name ? { name } : {}),
           ...metadata,
-          ids: targetMode === "selected" ? [...state.selected] : targetMode,
-          state: getStoredCueState(),
+          ids: targetMode === "selected" ? selectedTargets : targetMode,
+          state: getStoredCueState(cueTargetLights(targetMode, selectedTargets)),
           scaleEffect: $("#cue-scale-effect").checked,
           ...(state.programmerAttributes.has("effect") ? { effectDirection: $("#program-direction").value } : {}),
         },
@@ -2158,28 +3524,154 @@
       notify("Cue " + id + " recorded.", "success");
     } catch (error) { handleError(error); }
   }
-  async function updateCue(scene) {
+  function cueTargetLights(targetMode, selectedTargets = selectedProgrammerIds()) {
+    if (targetMode === "selected") {
+      const selected = new Set(selectedTargets);
+      return state.lights.filter((light) => selected.has(light.id));
+    }
+    if (targetMode === "guests") return state.lights.filter((light) => light.guest);
+    return state.lights;
+  }
+  function openCueUpdateDialog(scene) {
+    const dialog = $("#cue-update-dialog");
+    dialog.dataset.resourceType = "cue";
+    dialog.querySelector(".eyebrow").textContent = "Cue update";
+    const selectedTargets = selectedProgrammerIds();
     const targetMode = $("#cue-target-mode").value;
-    if (targetMode === "selected" && !state.selected.size) {
+    const selected = new Set(selectedTargets);
+    const cueTargets = scene.ids === "all"
+      ? state.lights.map((light) => light.id)
+      : scene.ids === "guests" ? state.lights.filter((light) => light.guest).map((light) => light.id) : scene.ids;
+    const removableCount = cueTargets.filter((id) => selected.has(id)).length;
+    $("#cue-update-dialog-title").textContent = "Update Cue " + scene.id + " · " + scene.name;
+    $("#cue-update-dialog-summary").textContent = targetMode === "selected"
+      ? selectedTargets.length + " selected fixture/phone" + (selectedTargets.length === 1 ? "" : "s") + " will be written."
+      : targetMode === "guests" ? "All joined phones, including future joins, will remain the cue target."
+        : "All fixtures and joined phones, including future joins, will remain the cue target.";
+    $("#cue-update-merge").disabled = targetMode === "selected" && selectedTargets.length === 0;
+    $("#cue-update-overwrite").disabled = targetMode === "selected" && selectedTargets.length === 0;
+    $("#cue-update-remove-summary").textContent = removableCount
+      ? removableCount + " selected fixture/phone" + (removableCount === 1 ? "" : "s") + " currently belong to this cue."
+      : "Select one or more fixtures or joined phones that belong to this cue to enable Remove.";
+    $("#cue-update-remove").disabled = removableCount === 0;
+    dialog.dataset.cueId = scene.id;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+  }
+  function hitIncludesLight(hit, light) {
+    if ((hit.excludedIds || []).includes(light.id)) return false;
+    const explicit = hit.ids === "all" || hit.ids === "fixtures" && !light.guest || hit.ids === "guests" && Boolean(light.guest) || Array.isArray(hit.ids) && hit.ids.includes(light.id);
+    const dynamicGuest = hit.guestTarget === "all" || (typeof hit.guestTarget === "object" && hit.guestTarget?.section === light.guest?.section);
+    return explicit || Boolean(light.guest && dynamicGuest);
+  }
+  function openHitUpdateDialog(hit) {
+    const dialog = $("#cue-update-dialog");
+    const selectedTargets = selectedProgrammerIds();
+    const selected = new Set(selectedTargets);
+    const removableCount = state.lights.filter((light) => selected.has(light.id) && hitIncludesLight(hit, light)).length;
+    const programmer = state.timecodeConsole?.getProgrammer?.() || {};
+    const attributes = (programmer.attributes || []).filter((attribute) => ["intensity", "colour", "effect"].includes(attribute));
+    dialog.dataset.resourceType = "hit";
+    dialog.dataset.resourceId = hit.id;
+    dialog.querySelector(".eyebrow").textContent = "HIT update";
+    $("#cue-update-dialog-title").textContent = "Update HIT · " + hit.name;
+    $("#cue-update-dialog-summary").textContent = attributes.length
+      ? `${attributes.join(", ")} will be applied to this saved hit. Its current targets and timing will be preserved.`
+      : "Select one or more programmer attributes before updating this hit.";
+    $("#cue-update-merge").disabled = attributes.length === 0;
+    $("#cue-update-overwrite").disabled = attributes.length === 0;
+    $("#cue-update-remove-summary").textContent = removableCount
+      ? `${removableCount} selected fixture/phone${removableCount === 1 ? "" : "s"} currently belong to this hit.`
+      : "Select one or more fixtures or joined phones that belong to this hit to enable Remove.";
+    $("#cue-update-remove").disabled = removableCount === 0;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+  }
+  window.webglowOpenHitUpdateDialog = openHitUpdateDialog;
+  function closeCueUpdateDialog() {
+    const dialog = $("#cue-update-dialog");
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.removeAttribute("open");
+    delete dialog.dataset.resourceType;
+    delete dialog.dataset.resourceId;
+  }
+  function submitCueUpdate(mode) {
+    const dialog = $("#cue-update-dialog");
+    const type = dialog.dataset.resourceType || "cue";
+    const resourceId = dialog.dataset.resourceId || dialog.dataset.cueId;
+    const scene = state.scenes.find((candidate) => candidate.id === resourceId);
+    const hit = state.timecodeConsole?.program?.hits?.find((candidate) => candidate.id === resourceId);
+    closeCueUpdateDialog();
+    if (type === "hit" && hit) void state.timecodeConsole?.updateHitFromProgrammer(hit.id, mode);
+    else if (scene) void updateCue(scene, mode);
+  }
+  $("#cue-update-dialog-close").addEventListener("click", closeCueUpdateDialog);
+  $("#cue-update-cancel").addEventListener("click", closeCueUpdateDialog);
+  $("#cue-update-dialog").addEventListener("click", (event) => { if (event.target === event.currentTarget) closeCueUpdateDialog(); });
+  $("#cue-update-dialog").addEventListener("close", () => {
+    delete $("#cue-update-dialog").dataset.cueId;
+    delete $("#cue-update-dialog").dataset.resourceType;
+    delete $("#cue-update-dialog").dataset.resourceId;
+  });
+  $("#cue-update-merge").addEventListener("click", () => submitCueUpdate("merge"));
+  $("#cue-update-overwrite").addEventListener("click", () => submitCueUpdate("replace"));
+  $("#cue-update-remove").addEventListener("click", () => submitCueUpdate("remove"));
+
+  async function updateCue(scene, mode = "merge") {
+    if (mode === "remove") {
+      const selectedTargets = selectedProgrammerIds();
+      if (!selectedTargets.length) {
+        notify("Select one or more fixtures or joined phones to remove from the cue.", "error");
+        return;
+      }
+      const selected = new Set(selectedTargets);
+      const originalTargets = scene.ids === "all"
+        ? state.lights.map((light) => light.id)
+        : scene.ids === "guests" ? state.lights.filter((light) => light.guest).map((light) => light.id) : scene.ids;
+      const nextTargets = originalTargets.filter((id) => !selected.has(id));
+      const removedCount = originalTargets.length - nextTargets.length;
+      if (!removedCount) {
+        notify("None of the selected fixtures or phones are targets of Cue " + scene.id + ".", "error");
+        return;
+      }
+      const dynamicWarning = typeof scene.ids === "string"
+        ? " This converts its dynamic target to the current fixture list; future joins will not be added automatically."
+        : "";
+      if (!window.confirm("Remove " + removedCount + " selected fixture/phone" + (removedCount === 1 ? "" : "s") + " from Cue " + scene.id + "? Its saved look will not change." + dynamicWarning)) return;
+      try {
+        const result = await api("/scenes/" + encodeURIComponent(scene.id), { method: "PATCH", body: { ids: nextTargets } });
+        state.scenes = state.scenes.map((candidate) => candidate.id === result.scene.id ? result.scene : candidate);
+        await loadScenes();
+        notify("Removed " + removedCount + " selected fixture/phone" + (removedCount === 1 ? "" : "s") + " from Cue " + scene.id + ".", "success");
+      } catch (error) { handleError(error); }
+      return;
+    }
+    const targetMode = $("#cue-target-mode").value;
+    const selectedTargets = selectedProgrammerIds();
+    if (targetMode === "selected" && !selectedTargets.length) {
       notify("Select fixtures, choose Audience guests, or choose All fixtures before updating targets.", "error");
       return;
     }
     try {
+      const cueState = getStoredCueState(cueTargetLights(targetMode, selectedTargets));
+      if (!state.programmerAttributes.has("intensity") || !Object.hasOwn(cueState, "brightness")) delete cueState.on;
       const result = await api("/scenes/" + encodeURIComponent(scene.id), {
         method: "PATCH",
         body: {
           name: $("#cue-name").value.trim() || scene.name,
           ...readCueMetadata(true),
-          state: { ...scene.state, ...getStoredCueState() },
-          stackId: state.activeCueStackId,
-          ids: targetMode === "selected" ? [...state.selected] : targetMode,
+          state: cueState,
+          stateMode: mode,
+          ids: targetMode === "selected" ? selectedTargets : targetMode,
           scaleEffect: $("#cue-scale-effect").checked,
           ...(state.programmerAttributes.has("effect") ? { effectDirection: $("#program-direction").value } : {}),
         },
       });
       state.scenes = state.scenes.map((candidate) => candidate.id === result.scene.id ? result.scene : candidate);
       await loadScenes();
-      notify("Cue " + scene.id + " updated from the programmer.", "success");
+      notify(mode === "replace"
+        ? "Cue " + scene.id + " overwritten with the selected programmer attributes. Unselected output attributes were removed."
+        : "Cue " + scene.id + " updated by merging selected programmer attributes; other saved attributes were preserved.", "success");
     } catch (error) { handleError(error); }
   }
   async function updateCueFade(cueId, input) {
@@ -2236,6 +3728,46 @@
     const nextIndex = currentIndex < 0 ? fallback : Math.max(0, Math.min(stackScenes.length - 1, currentIndex + direction));
     void runCue(stackScenes[nextIndex]);
   }
+  async function killActiveCue() {
+    const scene = state.scenes.find((candidate) => candidate.id === state.footerActiveCueId);
+    if (!scene) {
+      notify("There is no active cue to kill.", "error");
+      return;
+    }
+    if (state.cueReleaseInFlight) return;
+    if (state.liveApplyInFlight || state.clearAfterApply) {
+      notify("Wait for the current programmer update to finish, then kill the cue.", "error");
+      return;
+    }
+    state.cueReleaseInFlight = true;
+    $("#kill-active-cue").disabled = true;
+    if (state.liveApplyTimer) window.clearTimeout(state.liveApplyTimer);
+    state.liveApplyTimer = null;
+    state.liveApplyQueued = false;
+    try {
+      const result = await api("/scenes/" + encodeURIComponent(scene.id) + "/release", { method: "POST", body: {} });
+      const releasedById = new Map((result.lights || []).map((light) => [light.id, light]));
+      state.lights = state.lights.map((light) => releasedById.get(light.id) || light);
+      state.programmerBaseline.clear();
+      state.footerActiveCueReleased = true;
+      if (scene.stackId === state.activeCueStackId) state.activeCueReleased = true;
+      try {
+        window.localStorage.setItem("webglow.active-cue-released", scene.id);
+        window.localStorage.setItem("webglow.active-cue", scene.id);
+      } catch {}
+      renderFixtureGrid();
+      renderSetupLights();
+      renderCueList();
+      const message = "Cue " + scene.id + " killed · output released";
+      setStatus(message, "success");
+      notify("Cue " + scene.id + " killed. Its stack position remains available for GO and Back.", "success");
+    } catch (error) {
+      handleError(error);
+    } finally {
+      state.cueReleaseInFlight = false;
+      renderCueList();
+    }
+  }
   async function runCue(scene) {
     try {
       const recordPosition = state.timecodeConsole?.shouldRecordLiveCue()
@@ -2250,7 +3782,12 @@
       }
       state.lights = result.lights || state.lights;
       state.activeCueId = scene.id;
+      state.activeCueReleased = false;
+      state.footerActiveCueId = scene.id;
+      state.footerActiveCueReleased = false;
+      state.programmerBaseline.clear();
       try { window.localStorage.setItem("webglow.active-cue", scene.id); } catch {}
+      try { window.localStorage.removeItem("webglow.active-cue-released"); } catch {}
       renderFixtureGrid();
       renderSetupLights();
       renderCueList();
@@ -2275,9 +3812,10 @@
     $("#cue-scale-effect").checked = scene.scaleEffect === true;
     $("#cue-target-mode").value = scene.ids === "all" ? "all" : scene.ids === "guests" ? "guests" : "selected";
     state.programmerGuestTarget = scene.ids === "guests";
-    state.selected = scene.ids === "guests"
-      ? new Set(state.lights.filter((light) => light.guest).map((light) => light.id))
-      : new Set(Array.isArray(scene.ids) ? scene.ids.filter((id) => state.lights.some((light) => light.id === id)) : []);
+    state.programmerGuestSection = null;
+    const sceneIds = Array.isArray(scene.ids) ? scene.ids : [];
+    state.selected = new Set(sceneIds.filter((id) => state.lights.some((light) => light.id === id && !light.guest)));
+    state.selectedGuestIds = new Set(sceneIds.filter((id) => state.lights.some((light) => light.id === id && light.guest)));
     setCueTargetControls();
     renderFixtureGrid();
     updateCommandLine();
@@ -2290,7 +3828,13 @@
       state.scenes = state.scenes.filter((scene) => scene.id !== id);
       if (state.activeCueId === id) {
         state.activeCueId = null;
+        state.activeCueReleased = false;
         try { window.localStorage.removeItem("webglow.active-cue"); } catch {}
+        try { window.localStorage.removeItem("webglow.active-cue-released"); } catch {}
+      }
+      if (state.footerActiveCueId === id) {
+        state.footerActiveCueId = null;
+        state.footerActiveCueReleased = false;
       }
       renderCueList();
       notify("Cue " + id + " deleted.", "success");
@@ -2361,8 +3905,152 @@
       notify("Moved " + selected.length + " cue" + (selected.length === 1 ? "" : "s") + " into " + (state.stacks.find((stack) => stack.id === targetStackId)?.name || "the selected stack") + ".", "success");
     } catch (error) { handleError(error); }
   }
+  function playbackFaderTargets() {
+    return $("#playback-fader-type").value === "stack"
+      ? state.stacks.map((stack) => ({ id: stack.id, name: stack.name }))
+      : (state.timecodeConsole?.program?.hits || []).map((hit) => ({ id: hit.id, name: hit.name }));
+  }
+  function renderPlaybackFaderTargets() {
+    const select = $("#playback-fader-target");
+    if (!select) return;
+    const targets = playbackFaderTargets();
+    const previous = select.value;
+    select.replaceChildren(...targets.map((target) => new Option(target.name, target.id)));
+    if (targets.some((target) => target.id === previous)) select.value = previous;
+    $("#playback-fader-form button[type=submit]").disabled = targets.length === 0;
+    select.disabled = targets.length === 0;
+  }
+  async function refreshPlaybackFaders() {
+    try {
+      const result = await api("/playback/faders");
+      state.playbackFaders = result.faders || [];
+      state.stacks = result.stacks || state.stacks;
+      if (state.timecodeConsole?.program) state.timecodeConsole.program.hits = result.hits || state.timecodeConsole.program.hits || [];
+      renderPlaybackFaderTargets();
+      renderPlaybackFaderDeck();
+    } catch (error) { handleError(error); }
+  }
+  function renderPlaybackFaderDeck() {
+    const root = $("#playback-fader-grid");
+    if (!root) return;
+    root.replaceChildren();
+    const ordered = [...state.playbackFaders].sort((left, right) => left.slot - right.slot);
+    if (!ordered.length) {
+      root.append(element("p", "console-empty playback-fader-empty", "No faders assigned yet. Assign a cue stack or HIT above to create your playback surface."));
+      return;
+    }
+    for (const fader of ordered) {
+      const card = element("article", "playback-fader-card");
+      card.classList.toggle("playback-fader-hit", fader.targetType === "hit");
+      card.dataset.contextResource = "playback-fader";
+      card.dataset.resourceId = fader.id;
+      card.title = "Right-click to show API calls, rename, or remove this fader";
+      const target = fader.targetType === "stack"
+        ? state.stacks.find((stack) => stack.id === fader.targetId)
+        : (state.timecodeConsole?.program?.hits || []).find((hit) => hit.id === fader.targetId);
+      const targetName = target?.name || "Missing " + fader.targetType;
+      const header = element("header", "playback-fader-header");
+      header.append(element("span", "playback-fader-slot", String(fader.slot).padStart(2, "0")), element("div", "playback-fader-title", fader.name), element("small", "playback-fader-target", (fader.targetType === "stack" ? "Cue stack" : "HIT") + " · " + targetName));
+      card.append(header);
+      const controls = element("div", "playback-fader-controls");
+      if (fader.targetType === "stack" && target) {
+        const modeLabel = element("label", "playback-fader-mode", "Dimmer mix");
+        const mode = document.createElement("select");
+        mode.append(new Option("LTP · latest", "ltp"), new Option("HTP · highest", "htp"));
+        mode.value = target.mixMode || "ltp";
+        mode.addEventListener("change", async () => {
+          try {
+            const result = await api("/cue-stacks/" + encodeURIComponent(target.id), { method: "PATCH", body: { mixMode: mode.value } });
+            state.stacks = state.stacks.map((stack) => stack.id === target.id ? result.stack : stack);
+            notify(target.name + " dimmer mix set to " + mode.value.toUpperCase() + ".", "success");
+          } catch (error) { handleError(error); }
+        });
+        modeLabel.append(mode);
+        const masterLabel = element("label", "playback-fader-master");
+        masterLabel.append(element("span", "playback-fader-master-name", "Stack master"));
+        const master = document.createElement("input");
+        master.type = "range"; master.min = "0"; master.max = "100"; master.value = String(target.master ?? 100);
+        master.setAttribute("aria-label", "Intensity master for " + fader.name);
+        master.title = "Drag the large handle or click along the track to set intensity";
+        const output = element("output", "", master.value + "%");
+        let masterSendTimer = null;
+        const applyMaster = async () => {
+          masterSendTimer = null;
+          try {
+            const result = await api("/playback/faders/" + encodeURIComponent(fader.id) + "/control", { method: "POST", body: { action: "intensity", master: Number(master.value) } });
+            if (result.stack) state.stacks = state.stacks.map((stack) => stack.id === target.id ? result.stack : stack);
+            if (result.lights) { state.lights = result.lights; renderFixtureGrid(); renderSetupLights(); }
+          } catch (error) { handleError(error); }
+        };
+        master.addEventListener("input", () => {
+          output.value = master.value + "%"; output.textContent = master.value + "%";
+          if (masterSendTimer) window.clearTimeout(masterSendTimer);
+          masterSendTimer = window.setTimeout(() => { void applyMaster(); }, 80);
+        });
+        master.addEventListener("change", () => {
+          if (masterSendTimer) window.clearTimeout(masterSendTimer);
+          void applyMaster();
+        });
+        masterLabel.append(output, master);
+        controls.append(modeLabel, masterLabel);
+      }
+      const actions = element("div", "playback-fader-actions");
+      const specs = fader.targetType === "stack"
+        ? [["GO", "go", "go-button"], ["Back", "back", "subtle-button"], ["Pause follow", "pause", "subtle-button"], ["Resume follow", "resume", "subtle-button"], ["Release", "release", "danger-button"]]
+        : [["GO", "trigger", "go-button"], ["Release", "release", "danger-button"]];
+      for (const [label, action, style] of specs) {
+        const control = button(label, "console-button " + style + " playback-fader-action");
+        control.addEventListener("click", async () => {
+          control.disabled = true;
+          try {
+            const result = await api("/playback/faders/" + encodeURIComponent(fader.id) + "/control", { method: "POST", body: { action } });
+            if (Array.isArray(result?.lights)) { state.lights = result.lights; renderFixtureGrid(); renderSetupLights(); }
+            await refreshCuePlayback();
+            await loadScenes();
+            if (action === "go" || action === "trigger") notify(fader.name + " triggered.", "success");
+            else if (action === "release") notify(fader.name + " released.", "success");
+          } catch (error) { handleError(error); }
+          finally { control.disabled = false; }
+        });
+        actions.append(control);
+      }
+      controls.append(actions);
+      card.append(controls);
+      root.append(card);
+    }
+  }
+  async function removePlaybackFader(faderId) {
+    const fader = state.playbackFaders.find((candidate) => candidate.id === faderId);
+    if (!fader || !window.confirm("Remove playback fader “" + fader.name + "” from the deck?")) return;
+    try {
+      const faders = state.playbackFaders.filter((item) => item.id !== faderId);
+      const result = await api("/playback/faders", { method: "PUT", body: { faders } });
+      state.playbackFaders = result.faders || faders;
+      renderPlaybackFaderDeck();
+      notify("Playback fader removed.", "success");
+    } catch (error) { handleError(error); }
+  }
+  async function assignPlaybackFader(event) {
+    event.preventDefault();
+    const targetId = $("#playback-fader-target").value;
+    const target = playbackFaderTargets().find((item) => item.id === targetId);
+    if (!target) { notify("Choose a cue stack or HIT first.", "error"); return; }
+    const slot = Number($("#playback-fader-slot").value);
+    const fader = {
+      id: crypto.randomUUID(), slot, name: $("#playback-fader-name").value.trim() || target.name,
+      targetType: $("#playback-fader-type").value, targetId,
+    };
+    const faders = [...state.playbackFaders.filter((item) => item.slot !== slot), fader];
+    try {
+      const result = await api("/playback/faders", { method: "PUT", body: { faders } });
+      state.playbackFaders = result.faders || faders;
+      $("#playback-fader-name").value = "";
+      renderPlaybackFaderDeck();
+      notify("Fader " + slot + " assigned to " + target.name + ".", "success");
+    } catch (error) { handleError(error); }
+  }
   function switchView(path, replace) {
-    const normalized = VIEWS[path] ? path : "/";
+    const normalized = VIEWS[path] ? path : "/admin";
     const view = VIEWS[normalized];
     document.querySelectorAll(".app-view").forEach((section) => { section.hidden = section.id !== "view-" + view; });
     document.querySelector(".console-shell").classList.toggle("timeline-view-active", view === "playback");
@@ -2371,13 +4059,14 @@
     });
     document.title = "WebGlow " + (view === "console" ? "Program" : view[0].toUpperCase() + view.slice(1));
     if (!replace && window.location.pathname !== normalized) window.history.pushState({}, "", normalized);
+    if (view === "deck") void refreshPlaybackFaders();
   }
   function showAuth() {
     $("#auth-dialog").hidden = false;
     $("#auth-title").textContent = state.status?.setupRequired ? "Create your portal owner" : "Sign in to WebGlow";
     $("#auth-copy").textContent = state.status?.setupRequired
       ? "This first account protects the Program, Setup, and Settings areas. Use at least 12 characters for the password."
-      : "Use your portal username and password to continue.";
+      : "Use your portal username and password to continue. A Bearer token is only needed by external API clients.";
     $("#auth-submit").textContent = state.status?.setupRequired ? "Create account" : "Sign in";
     $("#show-reset").hidden = state.status?.setupRequired || !state.status?.passwordResetConfigured;
     $("#auth-username").focus();
@@ -2387,13 +4076,18 @@
     const error = $("#auth-error");
     error.textContent = "";
     try {
-      await api(state.status.setupRequired ? "/auth/setup" : "/auth/login", {
+      await api(state.status?.setupRequired ? "/auth/setup" : "/auth/login", {
         method: "POST",
         body: { username: $("#auth-username").value, password: $("#auth-password").value },
       });
-      $("#auth-dialog").hidden = true;
+      const ready = await bootstrap();
+      if (!ready) {
+        error.textContent = state.status?.authenticated
+          ? "Your portal sign-in was accepted, but a management request was still rejected. Refresh /admin and sign in again; you do not need a Bearer token for portal access."
+          : "Your credentials were accepted, but this browser did not retain the portal session. Open /admin directly using the same address and protocol, then sign in again.";
+        return;
+      }
       $("#auth-password").value = "";
-      await bootstrap();
       notify("Portal access granted.", "success");
     } catch (failure) { error.textContent = failure instanceof Error ? failure.message : "Unable to sign in."; }
   }
@@ -2414,9 +4108,10 @@
   async function bootstrap() {
     try {
       state.status = await api("/auth/status");
-      if (!state.status.authenticated) { showAuth(); return; }
+      if (!state.status.authenticated) { showAuth(); return false; }
       $("#auth-dialog").hidden = true;
       await Promise.all([loadLights(), loadScenes(), loadSettings(), loadMetrics(), loadGuests(), loadHistory(), loadMedia(), loadDmxSetup()]);
+      if (!state.cuePlaybackTimer) state.cuePlaybackTimer = window.setInterval(() => { void refreshCuePlayback(); }, 700);
       if (!state.timecodeConsole) {
         const { TimecodeConsole } = await import("/timecode-console.js");
         state.timecodeConsole = new TimecodeConsole({
@@ -2424,8 +4119,49 @@
           getScenes: () => state.scenes,
           getStacks: () => state.stacks,
           getActiveStackId: () => state.activeCueStackId,
-          getProgrammer: () => ({ ...effectiveProgrammer(), ids: [...state.selected], target: $("#cue-target-mode").value }),
-          getSelectedFixtureIds: () => [...state.selected],
+          getProgrammer: () => ({ ...effectiveProgrammer(), attributes: [...state.programmerAttributes], ids: selectedProgrammerIds(), target: $("#cue-target-mode").value }),
+          getSelectedFixtureIds: () => selectedProgrammerIds(),
+          getSelectedPhysicalFixtureIds: () => [...state.selected],
+          getDynamicGuestTarget: () => {
+            if (!state.programmerGuestTarget || state.settings.guestControlMode !== "scalable") return null;
+            const guestIds = state.lights
+              .filter((light) => light.guest && (!state.programmerGuestSection || light.guest.section === state.programmerGuestSection))
+              .map((light) => light.id);
+            return {
+              guestTarget: state.programmerGuestSection ? { section: state.programmerGuestSection } : "all",
+              guestIds,
+            };
+          },
+          getHitTargetCapabilities: (mode, cueId) => {
+            let targets = selectedLights();
+            if (mode === "all") targets = state.lights;
+            else if (mode === "fixtures") targets = state.lights.filter((light) => !light.guest);
+            else if (mode === "guests") targets = state.lights.filter((light) => light.guest);
+            else if (mode === "selected-guests") targets = [...new Map([...state.lights.filter((light) => state.selected.has(light.id)), ...state.lights.filter((light) => light.guest)].map((light) => [light.id, light])).values()];
+            else if (mode === "hit") {
+              const hit = state.timecodeConsole?.program?.hits?.find((candidate) => candidate.id === cueId);
+              if (!hit) targets = [];
+              else {
+                const ids = Array.isArray(hit.ids) ? new Set(hit.ids) : null;
+                targets = state.lights.filter((light) => {
+                  const explicit = hit.ids === "all" || hit.ids === "fixtures" && !light.guest || hit.ids === "guests" && Boolean(light.guest) || ids?.has(light.id);
+                  const dynamicGuest = hit.guestTarget === "all" || (typeof hit.guestTarget === "object" && hit.guestTarget?.section === light.guest?.section);
+                  return (explicit || Boolean(light.guest && dynamicGuest)) && !(hit.excludedIds || []).includes(light.id);
+                });
+              }
+            }
+            else if (mode === "cue") {
+              const cue = state.scenes.find((scene) => scene.id === cueId);
+              if (!cue) targets = [];
+              else if (cue.ids === "all") targets = state.lights;
+              else if (cue.ids === "guests") targets = state.lights.filter((light) => light.guest);
+              else {
+                const ids = new Set(cue.ids);
+                targets = state.lights.filter((light) => ids.has(light.id));
+              }
+            }
+            return programmerCapabilities(targets);
+          },
           getFixtureGroups: () => state.settings.fixtureGroups || [],
           notify,
           handleError,
@@ -2445,7 +4181,11 @@
         void loadLights().catch(handleError);
         void loadGuests().catch(handleError);
       }, 5000);
-    } catch (error) { handleError(error); }
+      return true;
+    } catch (error) {
+      handleError(error);
+      return false;
+    }
   }
   function renderSettingsCategory(category) {
     document.querySelectorAll("[data-settings-tab]").forEach((tab) => tab.classList.toggle("active", tab.dataset.settingsTab === category));
@@ -2456,7 +4196,7 @@
     const control = $("#showfile-export");
     control.disabled = true;
     try {
-      const response = await fetch(API + "/showfile?includeMedia=" + String(includeMedia), { credentials: "same-origin", headers: { Accept: "application/json" }, cache: "no-store" });
+      const response = await fetch(API + "/showfile?includeMedia=" + String(includeMedia), { credentials: "same-origin", headers: { Accept: "application/json", "X-WebGlow-Console": "true" }, cache: "no-store" });
       if (!response.ok) {
         const body = await response.json().catch(() => undefined);
         throw new Error(body?.error?.message || "Showfile export failed (" + response.status + ").");
@@ -2501,20 +4241,22 @@
       if (result.missingMedia) warnings.push(result.missingMedia + " media reference(s) were unavailable and cleared");
       if (result.wledFailures) warnings.push(result.wledFailures + " WLED fixture(s) did not respond");
       if (result.dmxFailures) warnings.push(result.dmxFailures + " DMX output update(s) failed; check the uDMX connection in Setup");
+      if (result.artnetFailures) warnings.push(result.artnetFailures + " Art-Net output update(s) failed; check the network interface and UDP 6454 access");
       setStatus("Connected", "success");
       notify("Showfile loaded: " + result.cues + " cues, " + result.timelines + " timeline(s)." + (warnings.length ? " " + warnings.join("; ") + "." : ""), warnings.length ? "error" : "success");
     } catch (error) { handleError(error); }
     finally { input.value = ""; input.disabled = false; }
   }
-  function getStoredCueState() {
+  function getStoredCueState(lights = selectedLights()) {
     const value = effectiveProgrammer();
     const stored = { on: true, fadeMs: value.fadeMs };
-    if (state.programmerAttributes.has("intensity")) stored.brightness = value.brightness;
-    if (state.programmerAttributes.has("colour")) stored.color = value.color;
-    if (state.programmerAttributes.has("effect")) {
+    const capabilities = programmerCapabilities(lights);
+    if (state.programmerAttributes.has("intensity") && capabilities.intensity) stored.brightness = value.brightness;
+    if (state.programmerAttributes.has("colour") && capabilities.color) stored.color = value.color;
+    if (state.programmerAttributes.has("effect") && capabilities.effects) {
       stored.pattern = value.pattern;
       stored.speed = value.speed;
-      if (value.pattern === "multi-chase") {
+      if (value.pattern === "multi-chase" || value.pattern === "color-chase") {
         stored.colors = value.colors;
         stored.colorTransitions = value.colorTransitions;
         stored.colorStepMs = value.colorStepMs;
@@ -2529,10 +4271,11 @@
     return stored;
   }
   function setProgrammerInputs(value = {}) {
+    const programFadeMs = Number($("#program-fade").value);
     state.programmer = {
       on: true,
       brightness: Number.isFinite(value.brightness) ? value.brightness : 80,
-      color: value.color || "#2EA8FF",
+      color: value.color || "#FFFFFF",
       colors: Array.isArray(value.colors) && value.colors.length >= 2 ? value.colors : ["#2EA8FF", "#FF3D81", "#FFD447"],
       colorTransition: value.colorTransition === "ramp" ? "ramp-up" : (["snap", "fade", "ramp-up", "ramp-down"].includes(value.colorTransition) ? value.colorTransition : "snap"),
       colorTransitions: Array.isArray(value.colorTransitions) && value.colorTransitions.length >= 2
@@ -2541,7 +4284,7 @@
       colorStepMs: Number.isFinite(value.colorStepMs) ? value.colorStepMs : 750,
       pattern: value.pattern || "solid",
       speed: Number.isFinite(value.speed) ? value.speed : 50,
-      fadeMs: Number.isFinite(value.fadeMs) ? value.fadeMs : 1000,
+      fadeMs: Number.isFinite(programFadeMs) ? programFadeMs : 1000,
       layers: Array.isArray(value.layers) ? value.layers.map((layer) => ({ ...layer })) : [],
       mediaOpacity: Number.isFinite(value.mediaOpacity) ? value.mediaOpacity : 100,
       mediaTouched: value.mediaUrl !== undefined || value.mediaKind !== undefined,
@@ -2606,7 +4349,26 @@
   $("#history-redo").addEventListener("click", () => { void moveHistory("redo"); });
   $("#editor-history-undo").addEventListener("click", () => { void moveEditorHistory("undo"); });
   $("#editor-history-redo").addEventListener("click", () => { void moveEditorHistory("redo"); });
+  $("#footer-playback-toggle").addEventListener("click", () => {
+    setFooterPlaybackOpen($("#footer-playback-panel").hidden);
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if ($("#footer-playback-panel").hidden || !(event.target instanceof Element) || event.target.closest(".console-footer-playback")) return;
+    setFooterPlaybackOpen(false);
+  });
   document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      if (document.querySelector("dialog[open], [role='dialog']:not([hidden])")) return;
+      if (!resourceContextMenu.hidden) {
+        closeResourceContextMenu();
+        event.preventDefault();
+        return;
+      }
+      if (!$("#footer-playback-panel").hidden) setFooterPlaybackOpen(false);
+      event.preventDefault();
+      void clearProgrammer();
+      return;
+    }
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
@@ -2641,7 +4403,6 @@
     syncMasters();
     scheduleProgrammerApply();
   });
-  $("#master-layout").addEventListener("change", (event) => setMasterLayout(event.currentTarget.value));
   $("#tap-division").addEventListener("change", (event) => {
     try { window.localStorage.setItem("webglow.tap-division", event.currentTarget.value); } catch {}
     notify("Tap division set to 1:" + event.currentTarget.value + ". Tap again to apply it.", "success");
@@ -2664,6 +4425,11 @@
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, { passive: false });
   document.querySelectorAll("[data-settings-tab]").forEach((tab) => tab.addEventListener("click", () => renderSettingsCategory(tab.dataset.settingsTab)));
+  async function sendArtNetDiscovery() {
+    const result = await api("/artnet/discover", { method: "POST" });
+    await loadDmxSetup();
+    return result;
+  }
   $("#permissions-refresh").addEventListener("click", () => {
     if (!state.timecodeConsole) return;
     void state.timecodeConsole.refreshDevices().catch(handleError);
@@ -2672,6 +4438,57 @@
     if (!state.timecodeConsole) return;
     void state.timecodeConsole.refreshDevices(true).then(() => notify("Microphone access checked. " + state.timecodeConsole.inputDevices.length + " addressable input(s) found.", "success")).catch(handleError);
   });
+  $("#permission-request-all").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const status = $("#permission-all-status");
+    button.disabled = true;
+    status.textContent = "Requesting microphone and local-network access…";
+    const errors = [];
+    let microphoneRequested = false;
+    let networkRequested = false;
+    try {
+      if (!state.timecodeConsole) throw new Error("The microphone permission checker is not available.");
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("Microphone access requires the WebGlow app or a secure browser context.");
+      await state.timecodeConsole.refreshDevices(true);
+      microphoneRequested = true;
+    } catch (error) {
+      errors.push("Microphone: " + (error instanceof Error ? error.message : String(error)));
+    }
+    try {
+      await sendArtNetDiscovery();
+      networkRequested = true;
+    } catch (error) {
+      errors.push("Local network: " + (error instanceof Error ? error.message : String(error)));
+      await loadDmxSetup().catch(() => undefined);
+    } finally {
+      await state.timecodeConsole?.updatePermissionDiagnostics().catch(() => undefined);
+      await loadDmxSetup().catch(() => undefined);
+      button.disabled = false;
+    }
+    const requested = [microphoneRequested ? "microphone" : "", networkRequested ? "local network" : ""].filter(Boolean).join(" and ");
+    status.textContent = errors.length
+      ? "Permission request finished with an issue: " + errors.join(" · ")
+      : "Requested " + requested + ". macOS may show a prompt; successful UDP send does not confirm fixture receipt.";
+    notify(errors.length ? status.textContent : "Requested " + requested + ". Approve any system prompts that appear.", errors.length ? "error" : "success");
+  });
+  $("#artnet-interface").addEventListener("change", async (event) => {
+    try {
+      const result = await api("/settings", { method: "PATCH", body: { artnetInterface: event.currentTarget.value } });
+      state.settings = { ...state.settings, ...result };
+      await loadDmxSetup();
+      notify("Art-Net network interface saved. Output status is shown below.", "success");
+    } catch (error) {
+      handleError(error);
+      await loadDmxSetup().catch(() => undefined);
+    }
+  });
+  $("#artnet-discover").addEventListener("click", async () => {
+    try {
+      const result = await sendArtNetDiscovery();
+      notify("Sent " + result.sent + " Art-Net discovery packet(s) on " + result.interface + ". Check for a macOS Local Network prompt.", "success");
+    } catch (error) { handleError(error); }
+  });
+  $("#refresh-artnet-status").addEventListener("click", () => { void loadDmxSetup().catch(handleError); });
   $("#settings-about").addEventListener("click", () => {
     const trigger = $("#settings-about");
     const verse = $("#psalm-easter-egg");
@@ -2698,19 +4515,35 @@
       notify("Fixture order saved.", "success");
     } catch (error) { handleError(error); }
   });
+  $("#fixture-page-add").addEventListener("click", () => {
+    const pages = fixturePagesFor(state.lights.filter((light) => !light.guest));
+    if (pages.length >= 12) { notify("A maximum of 12 fixture pages is available.", "error"); return; }
+    const suggested = "Page " + (pages.length + 1);
+    const name = window.prompt("Name this fixture page", suggested)?.trim();
+    if (!name) return;
+    if (pages.some((page) => page.name.toLocaleLowerCase() === name.toLocaleLowerCase())) { notify("Fixture page names must be unique.", "error"); return; }
+    const id = "page-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7);
+    pages.push({ id, name, placements: [] });
+    state.fixturePageId = id;
+    void persistFixturePages(pages, "Fixture page created.");
+  });
   $("#audience-behavior-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const seatSections = $("#seat-sections").value.split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
     try {
       const result = await api("/settings", { method: "PATCH", body: {
         seatSections,
+        guestControlMode: $("#guest-control-mode").value,
         autoRefreshDevices: $("#auto-refresh-devices").checked,
         virtualSubsectionsEnabled: $("#virtual-subsections-enabled").checked,
         virtualSubsectionsCount: Number($("#virtual-subsections-count").value),
       } });
       state.settings = { ...state.settings, ...result };
+      state.programmerGuestTarget = false;
+      state.programmerGuestSection = null;
+      state.selectedGuestIds.clear();
       renderFixtureGrid();
-      notify("Audience sections, effect subsections, and roster refresh settings saved.", "success");
+      notify("Phone screen mode, sections, and roster settings saved.", "success");
     } catch (error) { handleError(error); }
   });
   $("#virtual-subsections-enabled").addEventListener("change", (event) => {
@@ -2752,12 +4585,19 @@
   $("#program-color-step").addEventListener("input", () => { syncProgrammerFromInputs(); scheduleProgrammerApply(); });
   $("#program-add-color").addEventListener("click", addPaletteColor);
   $("#program-add-layer").addEventListener("click", addVisualLayer);
+  $("#screen-look-effect").addEventListener("click", (event) => {
+    const panel = $("#visual-layer-panel");
+    const open = panel.hidden;
+    panel.hidden = !open;
+    event.currentTarget.setAttribute("aria-expanded", String(open));
+    if (open) requestAnimationFrame(() => panel.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+  });
   document.querySelectorAll("[data-effect-preset]").forEach((button) => button.addEventListener("click", () => applyQuickEffectPreset(button.dataset.effectPreset)));
   $("#program-media-opacity").addEventListener("input", () => {
     $("#program-media-opacity-output").textContent = $("#program-media-opacity").value + "%";
     if (state.programmer.mediaTouched) { syncProgrammerFromInputs(); scheduleProgrammerApply(); }
   });
-  $("#program-fade").addEventListener("change", () => { syncProgrammerFromInputs(); updateCommandLine(); scheduleProgrammerApply(); });
+  $("#program-fade").addEventListener("change", () => { persistProgramFadePreference(); syncProgrammerFromInputs(); updateCommandLine(); });
   $("#program-direction").addEventListener("change", () => {
     updateCommandLine();
     if ($("#program-pattern").value !== "solid") scheduleProgrammerApply();
@@ -2775,37 +4615,22 @@
   $("#blackout").addEventListener("click", blackout);
   $("#master-blackout").addEventListener("click", blackout);
   $("#restore-output").addEventListener("click", restoreOutput);
-  $("#clear-programmer").addEventListener("click", () => {
-    if (state.clearArmed) {
-      state.clearArmed = false;
-      if (state.clearTimer) window.clearTimeout(state.clearTimer);
-      state.clearTimer = null;
-      const active = state.scenes.find((scene) => scene.id === state.activeCueId);
-      setProgrammerInputs(active?.state || {});
-      $("#program-direction").value = active?.effectDirection || "forward";
-      if (active) void runCue(active);
-      else notify("Programmer cleared to defaults; no cue is currently active.", "success");
-      return;
-    }
-    state.programmerGuestTarget = false;
-    state.selected.clear();
-    renderFixtureGrid();
-    state.clearArmed = true;
-    notify("Fixture selection cleared. Press Clear again to clear the programmer and restore the active cue.", "success");
-    state.clearTimer = window.setTimeout(() => { state.clearArmed = false; state.clearTimer = null; }, 1100);
-  });
+  $("#clear-programmer").addEventListener("click", () => { void clearProgrammer(); });
+  $("#kill-active-cue").addEventListener("click", () => { void killActiveCue(); });
   $("#all-fixtures").addEventListener("click", () => {
-    state.programmerGuestTarget = false;
-    state.selected = new Set(state.lights.map((light) => light.id));
+    state.selected = new Set(state.lights.filter((light) => !light.guest).map((light) => light.id));
     renderFixtureGrid();
     notify("All fixtures selected.", "success");
+  });
+  $("#fixture-selection-macros").addEventListener("click", (event) => {
+    const control = event.target.closest("[data-selection-macro]");
+    if (!control) return;
+    applyFixtureSelectionMacro(control.dataset.selectionMacro);
   });
   $("#fixture-group-on").addEventListener("click", () => { void setFixtureGroupOutput(true); });
   $("#fixture-group-off").addEventListener("click", () => { void setFixtureGroupOutput(false); });
   $("#save-fixture-group").addEventListener("click", () => { void saveFixtureGroup(); });
   $("#update-fixture-group").addEventListener("click", () => { void updateFixtureGroup(); });
-  $("#rename-fixture-group").addEventListener("click", () => { void renameFixtureGroup(); });
-  $("#delete-fixture-group").addEventListener("click", () => { void deleteFixtureGroup(); });
   $("#cue-target-mode").addEventListener("change", () => {
     if (["guests", "all"].includes($("#cue-target-mode").value)) $("#cue-scale-effect").checked = true;
     setCueTargetControls();
@@ -2817,8 +4642,6 @@
   $("#cue-duplicate-selected").addEventListener("click", () => { void duplicateSelectedCues(); });
   $("#cue-move-selected").addEventListener("click", () => { void moveSelectedCues(); });
   $("#cue-move-target").addEventListener("change", updateCueSelectionControls);
-  $("#cue-stack-earlier").addEventListener("click", () => { void moveStackOrder(-1); });
-  $("#cue-stack-later").addEventListener("click", () => { void moveStackOrder(1); });
   $("#create-cue-stack").addEventListener("click", async () => {
     const name = $("#cue-stack-name").value.trim();
     if (!name) { notify("Enter a name for the new cue stack.", "error"); return; }
@@ -2831,43 +4654,23 @@
       notify("Cue stack created. Record cues into it, then switch stacks from the cards.", "success");
     } catch (error) { handleError(error); }
   });
-  $("#rename-cue-stack").addEventListener("click", async () => {
-    const stack = state.stacks.find((item) => item.id === state.activeCueStackId);
-    const name = $("#cue-stack-name").value.trim();
-    if (!stack || !name) return;
-    try {
-      const result = await api("/cue-stacks/" + encodeURIComponent(stack.id), { method: "PATCH", body: { name } });
-      state.stacks = state.stacks.map((item) => item.id === stack.id ? result.stack : item);
-      renderCueList();
-      notify("Cue stack renamed.", "success");
-    } catch (error) { handleError(error); }
-  });
-  $("#delete-cue-stack").addEventListener("click", async () => {
-    const stack = state.stacks.find((item) => item.id === state.activeCueStackId);
-    if (!stack || stack.id === "main" || state.scenes.some((scene) => scene.stackId === stack.id)) return;
-    if (!window.confirm("Delete the empty “" + stack.name + "” cue stack?")) return;
-    try {
-      await api("/cue-stacks/" + encodeURIComponent(stack.id), { method: "DELETE" });
-      state.stacks = state.stacks.filter((item) => item.id !== stack.id);
-      state.activeCueStackId = state.stacks[0]?.id || "main";
-      try { window.localStorage.setItem("webglow.active-cue-stack", state.activeCueStackId); } catch {}
-      renderCueList();
-      notify("Empty cue stack deleted.", "success");
-    } catch (error) { handleError(error); }
-  });
   $("#cue-go-next").addEventListener("click", () => runCueStep(1));
   $("#cue-back").addEventListener("click", () => runCueStep(-1));
   $("#refresh-lights").addEventListener("click", () => { void loadLights().catch(handleError); });
   function syncFixtureTypeForm() {
     const isWled = $("#new-light-kind").value === "wled";
     const isDmx = $("#new-light-kind").value === "dmx";
+    const isArtNet = $("#new-light-kind").value === "artnet";
     $("#new-wled-url-field").hidden = !isWled;
     $("#new-wled-segment-field").hidden = !isWled;
-    $("#new-dmx-profile-field").hidden = !isDmx;
-    $("#new-dmx-address-field").hidden = !isDmx;
+    $("#new-dmx-profile-field").hidden = !(isDmx || isArtNet);
+    $("#new-dmx-address-field").hidden = !(isDmx || isArtNet);
+    $("#new-artnet-address-field").hidden = !isArtNet;
+    $("#new-artnet-universe-field").hidden = !isArtNet;
     $("#new-wled-url").required = isWled;
-    $("#new-dmx-profile").required = isDmx;
-    $("#create-fixture-button").textContent = isWled ? "Connect WLED fixture" : isDmx ? "Patch DMX fixture" : "Create web display";
+    $("#new-dmx-profile").required = isDmx || isArtNet;
+    $("#new-artnet-address").required = isArtNet;
+    $("#create-fixture-button").textContent = isWled ? "Connect WLED fixture" : isDmx ? "Patch DMX fixture" : isArtNet ? "Patch Art-Net fixture" : "Create web display";
   }
   $("#new-light-kind").addEventListener("change", syncFixtureTypeForm);
   $("#toggle-dmx-patch").addEventListener("click", (event) => {
@@ -2899,15 +4702,22 @@
             ? { wled: { url: $("#new-wled-url").value.trim(), segment: Number($("#new-wled-segment").value) } }
             : kind === "dmx"
               ? { dmx: { profileId: $("#new-dmx-profile").value, startAddress: Number($("#new-dmx-address").value) } }
+              : kind === "artnet"
+                ? { artnet: { address: $("#new-artnet-address").value.trim(), universe: Number($("#new-artnet-universe").value), profileId: $("#new-dmx-profile").value, startAddress: Number($("#new-dmx-address").value) } }
             : {}),
         },
       });
       state.lights.push(result.light);
       $("#new-light-id").value = ""; $("#new-light-name").value = "";
       if (kind === "wled") $("#new-wled-url").value = "";
-      if (kind === "dmx") { await loadDmxSetup(); $("#new-dmx-address").value = "1"; }
+      if (kind === "dmx" || kind === "artnet") {
+        await loadDmxSetup();
+        $("#new-dmx-address").value = "1";
+        if (kind === "artnet") { $("#new-artnet-address").value = ""; $("#new-artnet-universe").value = "0"; }
+      }
       renderFixtureGrid(); renderSetupLights();
-      notify(kind === "wled" ? "WLED fixture connected." : kind === "dmx" ? "DMX fixture patched and ready for the programmer." : "Fixture created. Copy its display URL.", "success");
+      if (result.outputWarning) notify("Art-Net fixture saved, but output failed: " + result.outputWarning, "error");
+      else notify(kind === "wled" ? "WLED fixture connected." : kind === "dmx" ? "DMX fixture patched and ready for the programmer." : kind === "artnet" ? "Art-Net fixture saved and ready for the programmer." : "Fixture created. Copy its display URL.", "success");
     } catch (error) { handleError(error); }
   });
   $("#add-dmx-channel").addEventListener("click", () => {
@@ -2950,7 +4760,7 @@
     const control = event.currentTarget;
     control.disabled = true;
     try {
-      const response = await fetch(API + "/application-url/qr", { credentials: "same-origin", headers: { Accept: "image/svg+xml" }, cache: "no-store" });
+      const response = await fetch(API + "/application-url/qr", { credentials: "same-origin", headers: { Accept: "image/svg+xml", "X-WebGlow-Console": "true" }, cache: "no-store" });
       if (!response.ok) {
         const body = await response.json().catch(() => undefined);
         throw new Error(body?.error?.message || "QR code generation failed.");
@@ -2993,8 +4803,7 @@
     });
     copy.addEventListener("click", async () => {
       if (!input.value) return;
-      await copyText(input.value);
-      notify(label[0].toUpperCase() + label.slice(1) + " copied.", "success");
+      if (await copyText(input.value)) notify(label[0].toUpperCase() + label.slice(1) + " copied.", "success");
     });
     $("#" + formId).addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -3131,7 +4940,7 @@
     const form = new FormData();
     form.append("file", input.files[0]);
     try {
-      const response = await fetch(API + "/media", { method: "POST", credentials: "same-origin", body: form, cache: "no-store" });
+      const response = await fetch(API + "/media", { method: "POST", credentials: "same-origin", headers: { "X-WebGlow-Console": "true" }, body: form, cache: "no-store" });
       const result = await response.json().catch(() => undefined);
       if (!response.ok) throw new Error(result?.error?.message || "Upload failed (" + response.status + ").");
       input.value = "";
@@ -3175,8 +4984,7 @@
       notify("Enable guest registration before sharing the join link.", "error");
       return;
     }
-    await copyText(guestJoinUrl());
-    notify("Guest join URL copied.", "success");
+    if (await copyText(guestJoinUrl())) notify("Guest join URL copied.", "success");
   });
   $("#password-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -3196,6 +5004,14 @@
       notify("Signed out.", "success");
     } catch (error) { handleError(error); }
   });
+  $("#playback-fader-form").addEventListener("submit", assignPlaybackFader);
+  $("#playback-fader-type").addEventListener("change", renderPlaybackFaderTargets);
+  $("#refresh-playback-faders").addEventListener("click", () => { void refreshPlaybackFaders(); });
+  $("#programmer-wled-presets").addEventListener("click", () => {
+    const targets = selectedLights().filter((light) => light.kind === "wled");
+    if (!targets.length) return;
+    void openWledPresetDialog(targets[0].id, targets.map((light) => light.id));
+  });
   $("#auth-form").addEventListener("submit", submitAuth);
   $("#show-reset").addEventListener("click", () => {
     $("#auth-dialog").hidden = true;
@@ -3206,6 +5022,7 @@
   $("#cancel-reset").addEventListener("click", () => { $("#reset-dialog").hidden = true; $("#auth-dialog").hidden = false; });
   $("#reset-form").addEventListener("submit", submitReset);
 
+  restoreProgramFadePreference();
   restoreMasterPreferences();
   resetDmxProfileForm();
   renderPalettePickers(state.programmer.colors, state.programmer.colorTransitions);

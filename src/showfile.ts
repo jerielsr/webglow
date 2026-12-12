@@ -1,5 +1,5 @@
 import { ApiError } from './errors.js';
-import { STAIRVILLE_LED_PAR_64_PROFILE, validateDmxFixtureProfile, validateDmxPatch } from './dmx.js';
+import { GENERIC_FRONTLIGHT_PROFILE, STAIRVILLE_LED_PAR_64_PROFILE, validateArtNetPatch, validateDmxFixtureProfile, validateDmxPatch } from './dmx.js';
 import {
   DEFAULT_LIGHT_STATE,
   type CueStackResource,
@@ -74,10 +74,12 @@ function stringArray(value: unknown, subject: string, maximum: number): string[]
 
 function validateFixture(value: unknown, index: number, now: string): LightResource {
   const record = asRecord(value, `fixtures[${index}]`);
-  rejectKeys(record, ['id', 'name', 'fixtureNumber', 'kind', 'wled', 'dmx', 'state'], `fixtures[${index}]`);
+  rejectKeys(record, ['id', 'name', 'fixtureNumber', 'kind', 'wled', 'dmx', 'artnet', 'state'], `fixtures[${index}]`);
   const rawWled = record.wled === undefined ? undefined : asRecord(record.wled, `fixtures[${index}].wled`);
   const rawDmx = record.dmx === undefined ? undefined : asRecord(record.dmx, `fixtures[${index}].dmx`);
+  const rawArtNet = record.artnet === undefined ? undefined : asRecord(record.artnet, `fixtures[${index}].artnet`);
   if (rawDmx) rejectKeys(rawDmx, ['profileId', 'startAddress'], `fixtures[${index}].dmx`);
+  if (rawArtNet) rejectKeys(rawArtNet, ['address', 'universe', 'profileId', 'startAddress'], `fixtures[${index}].artnet`);
   const input = validateCreateLight({
     id: record.id,
     name: record.name,
@@ -85,6 +87,7 @@ function validateFixture(value: unknown, index: number, now: string): LightResou
     kind: record.kind,
     ...(rawWled === undefined ? {} : { wled: { url: rawWled.url, segment: rawWled.segment } }),
     ...(rawDmx === undefined ? {} : { dmx: { profileId: rawDmx.profileId, startAddress: rawDmx.startAddress } }),
+    ...(rawArtNet === undefined ? {} : { artnet: { address: rawArtNet.address, universe: rawArtNet.universe, profileId: rawArtNet.profileId, startAddress: rawArtNet.startAddress } }),
   });
   if (!input.id || !input.name) throw new ApiError(400, 'invalid_showfile', `fixtures[${index}] must include an id and name.`);
   let wled = input.wled;
@@ -92,7 +95,7 @@ function validateFixture(value: unknown, index: number, now: string): LightResou
     const effectMap = asRecord(rawWled.effectMap, `fixtures[${index}].wled.effectMap`);
     const normalized: Record<string, number> = {};
     for (const [pattern, effect] of Object.entries(effectMap)) {
-      if (!['solid', 'breathe', 'pulse', 'strobe', 'rainbow', 'chase', 'twinkle', 'ramp-up', 'ramp-down', 'multi-chase'].includes(pattern) || !Number.isInteger(effect) || (effect as number) < 0) {
+      if (!['solid', 'breathe', 'pulse', 'strobe', 'rainbow', 'chase', 'twinkle', 'ramp-up', 'ramp-down', 'multi-chase', 'color-chase'].includes(pattern) || !Number.isInteger(effect) || (effect as number) < 0) {
         throw new ApiError(400, 'invalid_showfile', `fixtures[${index}].wled.effectMap contains an invalid effect.`);
       }
       normalized[pattern] = effect as number;
@@ -133,6 +136,7 @@ function validateFixture(value: unknown, index: number, now: string): LightResou
     kind,
     ...(kind === 'wled' && wled ? { wled } : {}),
     ...(kind === 'dmx' && input.dmx ? { dmx: input.dmx } : {}),
+    ...(kind === 'artnet' && input.artnet ? { artnet: input.artnet } : {}),
     state,
     revision: 0,
     updatedAt: now,
@@ -140,7 +144,7 @@ function validateFixture(value: unknown, index: number, now: string): LightResou
 }
 
 function validateCue(value: unknown, now: string): SceneResource {
-  const input = validateCreateScene(value);
+  const input = validateCreateScene(value, true);
   return {
     id: input.id,
     name: input.name ?? `Cue ${input.id}`,
@@ -179,10 +183,11 @@ export function validateShowfile(value: unknown): ImportedShowfile {
   const dmxProfiles = record.dmxProfiles === undefined ? [] : Array.isArray(record.dmxProfiles)
     ? record.dmxProfiles.map((profile) => validateDmxFixtureProfile(profile, { allowId: true }))
     : (() => { throw new ApiError(400, 'invalid_showfile', 'dmxProfiles must be a list of custom DMX profiles.'); })();
-  if (new Set(dmxProfiles.map((profile) => profile.id)).size !== dmxProfiles.length || dmxProfiles.some((profile) => profile.id === STAIRVILLE_LED_PAR_64_PROFILE.id)) {
+  if (new Set(dmxProfiles.map((profile) => profile.id)).size !== dmxProfiles.length || dmxProfiles.some((profile) => [STAIRVILLE_LED_PAR_64_PROFILE.id, GENERIC_FRONTLIGHT_PROFILE.id].includes(profile.id))) {
     throw new ApiError(400, 'invalid_showfile', 'DMX profile IDs must be unique and cannot replace a built-in profile.');
   }
-  validateDmxPatch(fixtures, [STAIRVILLE_LED_PAR_64_PROFILE, ...dmxProfiles]);
+  validateDmxPatch(fixtures, [STAIRVILLE_LED_PAR_64_PROFILE, GENERIC_FRONTLIGHT_PROFILE, ...dmxProfiles]);
+  validateArtNetPatch(fixtures, [STAIRVILLE_LED_PAR_64_PROFILE, GENERIC_FRONTLIGHT_PROFILE, ...dmxProfiles]);
 
   if (!Array.isArray(record.cues) || record.cues.length > 1_000) {
     throw new ApiError(400, 'invalid_showfile', 'cues must contain no more than 1,000 cues.');
@@ -197,7 +202,7 @@ export function validateShowfile(value: unknown): ImportedShowfile {
   }
   const stacks = record.cueStacks.map((value, index): CueStackResource => {
     const stack = asRecord(value, `cueStacks[${index}]`);
-    rejectKeys(stack, ['id', 'name', 'cueOrder', 'timelineEvents', 'timelineDurationMs', 'loop', 'loopCount', 'followStackId'], `cueStacks[${index}]`);
+    rejectKeys(stack, ['id', 'name', 'cueOrder', 'mixMode', 'master', 'timelineEvents', 'timelineDurationMs', 'loop', 'loopCount', 'followStackId'], `cueStacks[${index}]`);
     const id = validateCueStackId(stack.id);
     const name = validateName(stack.name);
     const cueOrder = stringArray(stack.cueOrder, `cueStacks[${index}].cueOrder`, 1_000).map(validateSceneId);
@@ -211,6 +216,8 @@ export function validateShowfile(value: unknown): ImportedShowfile {
       id,
       name,
       cueOrder,
+      ...(stack.mixMode === undefined ? {} : stack.mixMode === 'ltp' || stack.mixMode === 'htp' ? { mixMode: stack.mixMode } : (() => { throw new ApiError(400, 'invalid_showfile', `cueStacks[${index}].mixMode must be "ltp" or "htp".`); })()),
+      ...(stack.master === undefined ? {} : typeof stack.master === 'number' && Number.isFinite(stack.master) && stack.master >= 0 && stack.master <= 100 ? { master: stack.master } : (() => { throw new ApiError(400, 'invalid_showfile', `cueStacks[${index}].master must be from 0 to 100.`); })()),
       ...(timelineEvents === undefined ? {} : { timelineEvents }),
       ...(stack.timelineDurationMs === undefined ? {} : { timelineDurationMs: Number(stack.timelineDurationMs) }),
       ...(stack.loop === undefined ? {} : { loop: Boolean(stack.loop) }),
@@ -219,7 +226,9 @@ export function validateShowfile(value: unknown): ImportedShowfile {
       updatedAt: now,
     };
   });
-  if (!stacks.some((stack) => stack.id === 'main')) stacks.unshift({ id: 'main', name: 'Main', cueOrder: [], updatedAt: now });
+  if (!stacks.some((stack) => stack.id === 'main') && scenes.some((scene) => scene.stackId === 'main')) {
+    stacks.unshift({ id: 'main', name: 'Main', cueOrder: [], updatedAt: now });
+  }
   if (new Set(stacks.map((stack) => stack.id)).size !== stacks.length || new Set(stacks.map((stack) => stack.name.toLocaleLowerCase())).size !== stacks.length) {
     throw new ApiError(400, 'invalid_showfile', 'Cue stack IDs and names must be unique.');
   }

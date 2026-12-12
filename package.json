@@ -60,7 +60,7 @@
       ],
       "extendInfo": {
         "NSMicrophoneUsageDescription": "WebGlow listens to the selected microphone to decode SMPTE LTC timecode for cue playback.",
-        "NSLocalNetworkUsageDescription": "WebGlow connects to guest display devices and WLED fixtures on your local network."
+        "NSLocalNetworkUsageDescription": "WebGlow connects to guest display devices, WLED fixtures, and Art-Net lighting fixtures on your local network."
       }
     },
     "dmg": {

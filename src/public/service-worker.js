@@ -1,6 +1,7 @@
-const CACHE_NAME = "webglow-console-v17";
+const CACHE_NAME = "webglow-console-v21";
 const APP_ASSETS = [
   "/",
+  "/admin",
   "/app.html",
   "/portal.css",
   "/app.js",
@@ -35,6 +36,6 @@ self.addEventListener("fetch", (event) => {
         void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         return response;
       })
-      .catch(() => caches.match(request).then((cached) => cached || caches.match("/"))),
+      .catch(() => caches.match(request).then((cached) => cached || caches.match("/admin"))),
   );
 });
