@@ -40,26 +40,17 @@ function wledUrl(base: string, path: string): string {
 }
 
 function hexFromRgb(value: unknown): string | undefined {
-  if (typeof value === 'string' && /^#?[0-9A-F]{6}(?:[0-9A-F]{2})?$/i.test(value)) {
-    return '#' + value.replace(/^#/, '').slice(0, 6).toUpperCase();
-  }
   if (!Array.isArray(value) || value.length < 3 || !value.slice(0, 3).every((part) => Number.isInteger(part) && part >= 0 && part <= 255)) {
     return undefined;
   }
   return '#' + value.slice(0, 3).map((part) => (part as number).toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 
-function selectedSegment(state: Record<string, unknown>, segmentId: number): Record<string, unknown> | undefined {
+function selectedSegment(state: Record<string, unknown>, segmentId: number): Record<string, unknown> {
   const raw = state.seg;
   const segments = Array.isArray(raw) ? raw : raw === undefined ? [] : [raw];
-  for (const [index, value] of segments.entries()) {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) continue;
-    const segment = asRecord(value);
-    // WLED omits `id` when it can infer the ID from array order.
-    const id = Number.isInteger(segment.id) ? segment.id : index;
-    if (id === segmentId) return segment;
-  }
-  return undefined;
+  const matched = segments.map(asRecord).find((segment) => segment.id === segmentId);
+  return matched ?? asRecord(segments[0]);
 }
 
 function effectMapFrom(effects: unknown): Partial<Record<Pattern, number>> {
@@ -87,7 +78,7 @@ function patternForEffect(effectMap: Partial<Record<Pattern, number>>, effect: u
 
 function stateFromWled(response: Record<string, unknown>, segmentId: number, effectMap: Partial<Record<Pattern, number>>): LightState {
   const state = asRecord(response.state ?? response);
-  const segment = selectedSegment(state, segmentId) ?? {};
+  const segment = selectedSegment(state, segmentId);
   const brightness = numberInRange(state.bri, 0, 255, 255);
   const segmentBrightness = numberInRange(segment.bri, 0, 255, brightness);
   const effect = segment.fx;
@@ -95,9 +86,9 @@ function stateFromWled(response: Record<string, unknown>, segmentId: number, eff
   const transition = numberInRange(state.transition, 0, 65535, 0);
   return {
     ...DEFAULT_LIGHT_STATE,
-    on: typeof segment.on === 'boolean' ? segment.on : typeof state.on === 'boolean' ? state.on : true,
+    on: typeof state.on === 'boolean' ? state.on : true,
     brightness: Math.round((segmentBrightness / 255) * 100),
-    color: hexFromRgb(Array.isArray(segment.col) ? segment.col[0] : undefined) ?? DEFAULT_LIGHT_STATE.color,
+    color: hexFromRgb(segment.col && Array.isArray(segment.col) ? segment.col[0] : undefined) ?? DEFAULT_LIGHT_STATE.color,
     pattern: patternForEffect(effectMap, effect),
     speed: Math.round((speed / 255) * 100),
     fadeMs: Math.round(transition * 100),
@@ -120,21 +111,21 @@ function rgbFromHex(color: string): [number, number, number] {
  * effect IDs offered by that particular firmware/build.
  */
 export class WledClient {
-  constructor(private readonly request: FetchLike = fetch) {}
+  private timeoutProvider: () => number;
+
+  constructor(private readonly request: FetchLike = fetch, timeoutMs: () => number = () => WLED_REQUEST_TIMEOUT_MS) {
+    this.timeoutProvider = timeoutMs;
+  }
+
+  setTimeoutProvider(provider: () => number): void {
+    this.timeoutProvider = provider;
+  }
 
   async inspect(config: Pick<WledFixtureConfig, 'url' | 'segment'>): Promise<WledInspection> {
     const response = await this.fetchJson(wledUrl(config.url, '/json'));
     const info = asRecord(response.info);
     const effectMap = effectMapFrom(response.effects);
     const wledState = asRecord(response.state ?? response);
-    if (!selectedSegment(wledState, config.segment)) {
-      throw new ApiError(
-        502,
-        'wled_invalid_response',
-        `WLED at ${new URL(config.url).host} did not report segment ${config.segment}. Check the segment number in WLED and try again.`,
-        { segment: config.segment },
-      );
-    }
     const preset = Number(wledState.ps);
     return {
       ...(typeof info.name === 'string' && info.name.trim() ? { name: info.name.trim() } : {}),
@@ -180,6 +171,7 @@ export class WledClient {
     const sparkle = light.state.pattern === 'twinkle';
     const payload: Record<string, unknown> = {
       ...(clearPreset || light.wledPreset ? { ps: -1 } : {}),
+      on: light.state.on,
       tt: Math.min(65535, Math.round(light.state.fadeMs / 100)),
       // WLED uses this uint32 timebase to calculate the phase of an effect.
       // Every fixture receives the identical value, keeping compatible
@@ -188,11 +180,7 @@ export class WledClient {
       seg: [
         {
           id: light.wled.segment,
-          // Keep the command segment-scoped. WLED's top-level `on` changes
-          // every segment on the controller, which is wrong when WebGlow has
-          // more than one fixture patched to a single WLED device.
-          on: light.state.on,
-          bri: Math.round((light.state.brightness / 100) * 255),
+          ...(light.state.on ? { bri: Math.max(1, Math.round((light.state.brightness / 100) * 255)) } : {}),
           col: activePalette.map(rgbFromHex),
           sx: Math.round((light.state.speed / 100) * 255),
           ix: multiColorEffect ? 224 : sparkle ? 220 : 128,
@@ -200,9 +188,7 @@ export class WledClient {
           // make chase bands and sparkle points clearly visible on LED strips.
           grp: multiColorEffect || sparkle ? 4 : 1,
           spc: 0,
-          // Explicitly fall back to Solid when the connected firmware has no
-          // matching effect; omitting `fx` would leave a stale WLED effect on.
-          fx: effect ?? 0,
+          ...(effect === undefined && light.state.pattern !== 'solid' ? {} : { fx: effect ?? 0 }),
         },
       ],
     };
@@ -214,54 +200,22 @@ export class WledClient {
   }
 
   private async fetchJson(url: string, init?: RequestInit): Promise<Record<string, unknown>> {
-    const endpoint = new URL(url);
-    const controller = new AbortController();
-    let timedOut = false;
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, WLED_REQUEST_TIMEOUT_MS);
+    let response: Response;
+    const requestTimeoutMs = Math.max(500, Math.min(30_000, this.timeoutProvider()));
     try {
-      const response = await this.request(url, {
-        ...init,
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const reason = response.status === 401 || response.status === 403
-          ? `WLED rejected access with HTTP ${response.status}; check the device's security settings.`
-          : `WLED returned HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}.`;
-        throw new ApiError(502, 'wled_unreachable', `${reason} (${endpoint.host}${endpoint.pathname})`, {
-          host: endpoint.host,
-          endpoint: endpoint.pathname,
-          status: response.status,
-        });
-      }
-      let body: unknown;
-      try {
-        body = await response.json();
-      } catch (error) {
-        if (timedOut) throw error;
-        throw new ApiError(502, 'wled_invalid_response', `WLED at ${endpoint.host}${endpoint.pathname} did not return valid JSON.`);
-      }
-      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-        throw new ApiError(502, 'wled_invalid_response', 'The WLED fixture did not return a valid JSON response.');
-      }
-      if ((body as Record<string, unknown>).success === false) {
-        throw new ApiError(502, 'wled_unreachable', `WLED at ${endpoint.host}${endpoint.pathname} rejected the command.`);
-      }
-      return body as Record<string, unknown>;
+      response = await this.request(url, { ...init, signal: AbortSignal.timeout(requestTimeoutMs) });
     } catch (error) {
-      if (error instanceof ApiError) throw error;
       const failure = typeof error === 'object' && error !== null
         ? error as { name?: unknown; message?: unknown; cause?: unknown; code?: unknown }
         : {};
       const cause = typeof failure.cause === 'object' && failure.cause !== null
         ? failure.cause as { code?: unknown; message?: unknown }
         : undefined;
+      const endpoint = new URL(url);
+      const host = endpoint.host;
       const socketCode = typeof cause?.code === 'string' ? cause.code : typeof failure.code === 'string' ? failure.code : undefined;
-      const reason = timedOut || failure.name === 'TimeoutError'
-        ? `timed out after ${WLED_REQUEST_TIMEOUT_MS / 1_000} seconds`
+      const reason = failure.name === 'TimeoutError'
+        ? `timed out after ${requestTimeoutMs / 1_000} seconds`
         : socketCode === 'ECONNREFUSED' ? `connection was refused (${socketCode})`
           : socketCode === 'EHOSTUNREACH' || socketCode === 'ENETUNREACH' ? `the network path is unreachable (${socketCode})`
             : socketCode === 'EACCES' || socketCode === 'EPERM' ? `the operating system or a network policy blocked the connection (${socketCode})`
@@ -275,11 +229,17 @@ export class WledClient {
       throw new ApiError(
         502,
         'wled_unreachable',
-        `WebGlow's service could not reach WLED at ${endpoint.host}${endpoint.pathname}: ${reason}. Requests run from the computer hosting WebGlow, not the browser; confirm this exact API URL works, then check the host firewall and network VLAN/client isolation.${macLocalNetworkGuidance}`,
-        { host: endpoint.host, endpoint: endpoint.pathname, reason },
+        `WebGlow's service could not reach WLED at ${host}${endpoint.pathname}: ${reason}. Requests run from the computer hosting WebGlow, not the browser; confirm this exact API URL works, then check the host firewall and network VLAN/client isolation.${macLocalNetworkGuidance}`,
+        { host, endpoint: endpoint.pathname, reason },
       );
-    } finally {
-      clearTimeout(timeout);
     }
+    if (!response.ok) {
+      throw new ApiError(502, 'wled_unreachable', 'The WLED fixture returned HTTP ' + response.status + '.');
+    }
+    const body = await response.json().catch(() => undefined);
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      throw new ApiError(502, 'wled_invalid_response', 'The WLED fixture did not return a valid JSON response.');
+    }
+    return body as Record<string, unknown>;
   }
 }

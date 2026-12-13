@@ -47,19 +47,19 @@
     blackoutRestoreIds: [],
     liveApplyTimer: null,
     liveApplyInFlight: false,
+    liveApplySettled: Promise.resolve(),
     liveApplyQueued: false,
     activeCueId: null,
     activeCueReleased: false,
     footerActiveCueId: null,
     footerActiveCueReleased: false,
     cueReleaseInFlight: false,
-    programmerBaseline: new Map(),
     clearAfterApply: false,
     programmerAttributes: new Set(["intensity", "effect"]),
     draggingFixtureId: null,
     tapTimes: [],
     currentBpm: null,
-    programmer: { on: true, brightness: 80, color: "#FFFFFF", colors: ["#2EA8FF", "#FF3D81", "#FFD447"], colorTransition: "snap", colorTransitions: ["snap", "snap", "snap"], colorStepMs: 750, pattern: "solid", speed: 50, fadeMs: 1000, layers: [], mediaOpacity: 100, mediaTouched: false },
+    programmer: { on: false, brightness: 0, brightnessTouched: false, color: "#000000", colors: ["#000000", "#000000", "#000000"], colorTransition: "snap", colorTransitions: ["snap", "snap", "snap"], colorStepMs: 750, pattern: "solid", speed: 0, fadeMs: 1000, layers: [], mediaOpacity: 0, mediaTouched: false },
   };
   const $ = (selector) => document.querySelector(selector);
   const toast = $("#toast");
@@ -507,7 +507,10 @@
     }
     const source = light.state;
     const next = { ...state.programmer };
-    if (attributes.includes("intensity")) next.brightness = source.brightness;
+    if (attributes.includes("intensity")) {
+      next.on = source.on;
+      next.brightness = source.brightness;
+    }
     if (attributes.includes("colour")) next.color = source.color;
     if (attributes.includes("effect")) {
       next.pattern = source.pattern || "solid";
@@ -558,7 +561,7 @@
     const programmer = effectiveProgrammer();
     const patch = { fadeMs: programmer.fadeMs };
     if (attributes.includes("intensity")) {
-      patch.on = true;
+      patch.on = programmer.on;
       patch.brightness = programmer.brightness;
     }
     if (attributes.includes("colour")) patch.color = programmer.color;
@@ -760,8 +763,11 @@
       : wledTargets.length === 1 ? "Choose a saved preset for the selected WLED fixture" : "Select a WLED fixture to browse its saved presets";
     const colorTab = document.querySelector('[data-attribute="colour"]');
     const effectTab = document.querySelector('[data-attribute="effect"]');
+    const intensityTab = document.querySelector('[data-attribute="intensity"]');
+    intensityTab.hidden = !capabilities.intensity;
     colorTab.hidden = !capabilities.color;
     effectTab.hidden = !capabilities.effects;
+    $("#programmer-brightness-control").hidden = !capabilities.intensity;
     $("#programmer-colour-controls").hidden = !capabilities.color;
     $("#programmer-speed-control").hidden = !capabilities.effects;
     $("#programmer-pattern-control").hidden = !capabilities.effects;
@@ -896,11 +902,12 @@
     const grand = Number($("#grand-master").value) / 100;
     const rate = Number($("#rate-master").value) / 100;
     const fade = Number($("#fade-master").value) / 100;
-    const { mediaTouched: _mediaTouched, ...programmer } = state.programmer;
+    const { mediaTouched: _mediaTouched, brightnessTouched: _brightnessTouched, ...programmer } = state.programmer;
+    const brightness = Math.round(state.programmer.brightness * grand);
     return {
       ...programmer,
-      on: true,
-      brightness: Math.round(state.programmer.brightness * grand),
+      on: Boolean(state.programmer.on && brightness > 0),
+      brightness,
       speed: Math.min(100, Math.round(state.programmer.speed * rate)),
       fadeMs: Math.round(state.programmer.fadeMs * fade),
     };
@@ -909,10 +916,13 @@
     const basePattern = $("#program-pattern").value;
     const colors = [...document.querySelectorAll("#program-color-palette input[type=\"color\"]")].map((input) => input.value.toUpperCase());
     const multiChaseEnabled = basePattern === "chase" && state.programmer.pattern === "multi-chase";
+    const brightness = Number($("#program-brightness").value);
+    const brightnessChanged = Number.isFinite(brightness) && brightness !== state.programmer.brightness;
     state.programmer = {
       ...state.programmer,
-      on: true,
-      brightness: Number($("#program-brightness").value),
+      on: brightnessChanged ? brightness > 0 : Boolean(state.programmer.on && brightness > 0),
+      brightness,
+      brightnessTouched: state.programmer.brightnessTouched || brightnessChanged,
       color: $("#program-colour").value,
       colors: colors.length >= 2 ? colors : ["#2EA8FF", "#FF3D81"],
       colorTransitions: [...document.querySelectorAll("#program-color-palette [data-color-transition]")].map((select) => select.value),
@@ -2642,7 +2652,9 @@
     add("Automation token", state.settings.controllerBearerTokenConfigured ? "Configured" : "Not configured");
     add("Recovery token", state.settings.passwordResetConfigured ? "Configured" : "Not configured");
     if (state.settings.server) {
+      add("Bind address", state.settings.server.host || "Unknown");
       add("Listening port", String(state.settings.server.port));
+      if (state.settings.server.restartRequired) add("Listener settings", "Saved changes apply after restart");
       const https = state.settings.server.https;
       if (https) {
         add("HTTPS listener", https.enabled ? "Enabled · public port " + https.publicPort : "Disabled");
@@ -2737,8 +2749,7 @@
   }
   function openFreeShowTriggerModal(type, item) {
     const base = state.settings.publicBaseUrl || window.location.origin;
-    const path = type === "hit" ? "/api/v1/hits/" + encodeURIComponent(item.id) + "/trigger" : "/api/v1/";
-    const url = new URL(path, base).toString();
+    const url = new URL("/api/v1/", base).toString();
     const label = type === "hit" ? "HIT" : type === "sequence" ? "Song timeline" : type === "fader" ? "Playback fader" : "Cue";
     $("#cue-api-title").textContent = "FreeShow · " + label + " · " + item.name;
     $("#cue-api-url").value = url;
@@ -2746,7 +2757,7 @@
     modal.dataset.resourceType = type;
     modal.dataset.resourceId = item.id;
     $("#cue-api-instructions").textContent = type === "hit"
-      ? "Use this HIT-specific POST URL. In FreeShow, send triggerToken as a JSON message value; the key authorizes this HIT, which uses its saved hold, sweep, and fade-out timings."
+      ? "Use this shared POST URL. In FreeShow, send only triggerToken as a JSON message value; the key selects this HIT, which uses its saved hold, sweep, and fade-out timings."
       : type === "sequence"
         ? "Use this shared POST URL. In FreeShow, send triggerToken as a JSON message value to play this song timeline. Add positionMs (milliseconds) to start at a cue position inside the song, for example 42000 starts at 42 seconds. Events earlier than that position are skipped."
         : type === "fader"
@@ -3146,10 +3157,39 @@
     $("#virtual-subsections-count").value = String(state.settings.virtualSubsectionsCount || 3);
     $("#virtual-subsections-count-field").hidden = !$("#virtual-subsections-enabled").checked;
     $("#fixture-sort-mode").value = state.settings.fixtureSortMode || "id";
+    $("#network-host").value = state.settings.networkHost || state.settings.server?.host || "0.0.0.0";
+    $("#network-port").value = String(state.settings.networkPort || state.settings.server?.port || 1828);
+    $("#https-port").value = String(state.settings.httpsPort || state.settings.server?.https?.port || 18443);
+    $("#allowed-client-networks").value = (state.settings.allowedClientNetworks || []).join("\n");
+    $("#allowed-origins").value = (state.settings.allowedOrigins || []).join("\n");
+    $("#wled-request-timeout").value = String(state.settings.wledRequestTimeoutMs || 5000);
     renderFixtureGroupControls();
     renderFixtureGrid();
     renderSettingsCategory(document.querySelector("[data-settings-tab].active")?.dataset.settingsTab || "display");
     void loadCloudflared().catch(handleError);
+    void loadNetworkLogs().catch(handleError);
+  }
+  function renderNetworkLogs(entries) {
+    const container = $("#network-logs");
+    container.replaceChildren();
+    if (!entries.length) {
+      container.append(element("p", "console-copy", "No network events recorded yet."));
+      return;
+    }
+    for (const entry of entries) {
+      const row = element("article", "network-log-entry");
+      const heading = element("div", "network-log-heading");
+      heading.append(element("strong", "network-log-level " + entry.level, entry.level.toUpperCase()));
+      heading.append(element("time", "", new Date(entry.timestamp).toLocaleString()));
+      const description = element("p", "network-log-message", entry.message);
+      const detailParts = [entry.category, entry.method, entry.route, entry.status ? "HTTP " + entry.status : "", entry.source || "", Number.isFinite(entry.durationMs) ? entry.durationMs + " ms" : ""].filter(Boolean);
+      row.append(heading, description, element("small", "network-log-detail", detailParts.join(" · ")));
+      container.append(row);
+    }
+  }
+  async function loadNetworkLogs() {
+    const result = await api("/network/logs?limit=200");
+    renderNetworkLogs(result.entries || []);
   }
   async function loadCloudflared() {
     const tunnel = await api("/tunnel");
@@ -3219,38 +3259,15 @@
       void applyProgrammer(true);
     }, 65);
   }
-  function captureProgrammerBaseline() {
-    for (const light of selectedLights()) {
-      if (!state.programmerBaseline.has(light.id)) state.programmerBaseline.set(light.id, JSON.parse(JSON.stringify(light.state)));
-    }
-  }
-  function programmerRestorePatch(saved, fadeMs) {
-    return {
-      on: saved.on,
-      brightness: saved.brightness,
-      color: saved.color,
-      colors: Array.isArray(saved.colors) ? saved.colors : null,
-      colorTransition: saved.colorTransition || "snap",
-      colorTransitions: Array.isArray(saved.colorTransitions) ? saved.colorTransitions : null,
-      colorStepMs: saved.colorStepMs,
-      pattern: saved.pattern,
-      speed: saved.speed,
-      fadeMs,
-      phaseOffset: saved.phaseOffset,
-      mediaUrl: saved.mediaUrl || null,
-      mediaKind: saved.mediaKind || null,
-      mediaOpacity: saved.mediaOpacity ?? 100,
-      layers: Array.isArray(saved.layers) ? saved.layers : null,
-    };
-  }
   async function applyProgrammer(live = false) {
     syncProgrammerFromInputs();
-    captureProgrammerBaseline();
     if (state.liveApplyInFlight) {
       state.liveApplyQueued = true;
       return;
     }
     state.liveApplyInFlight = true;
+    let settleLiveApply;
+    state.liveApplySettled = new Promise((resolve) => { settleLiveApply = resolve; });
     try {
       if (state.programmerGuestTarget && !selectedLights().length) {
         $("#live-programmer-status").textContent = state.programmerGuestSection ? "Waiting for phones in " + state.programmerGuestSection : "Waiting for audience guests";
@@ -3260,7 +3277,7 @@
       const programmedTargets = targetIds();
       const useChaseHelper = program.pattern === "chase" && !program.layers?.length && !state.programmer.mediaTouched;
       const result = useChaseHelper
-        ? await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } })
+        ? await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: program.on } })
         : await api("/lights/batch", { method: "POST", body: { ids: programmedTargets, state: program, direction: $("#program-direction").value } });
       state.lights = result.lights || state.lights;
       state.timecodeConsole?.recordProgrammerSnapshot(program, programmedTargets);
@@ -3272,6 +3289,7 @@
     } catch (error) { $("#live-programmer-status").textContent = "Live output unavailable"; handleError(error); }
     finally {
       state.liveApplyInFlight = false;
+      settleLiveApply?.();
       if (state.clearAfterApply) {
         state.clearAfterApply = false;
         state.liveApplyQueued = false;
@@ -3292,37 +3310,50 @@
       return;
     }
     state.clearAfterApply = false;
-    const knownIds = new Set(state.lights.map((light) => light.id));
-    const snapshots = [...state.programmerBaseline.entries()].filter(([id]) => knownIds.has(id));
     state.programmerGuestTarget = false;
     state.programmerGuestSection = null;
     state.selectedGuestIds.clear();
     state.selected.clear();
-    setProgrammerInputs({});
+    setProgrammerInputs({
+      on: false,
+      brightness: 0,
+      color: "#000000",
+      colors: ["#000000", "#000000"],
+      colorTransition: "snap",
+      colorTransitions: ["snap", "snap"],
+      pattern: "solid",
+      speed: 0,
+      layers: [],
+      mediaUrl: null,
+      mediaKind: null,
+      mediaOpacity: 0,
+    });
+    state.blackoutActive = false;
+    state.blackoutRestoreIds = [];
+    renderBlackoutState();
     $("#program-direction").value = "forward";
     renderFixtureGrid();
     updateCommandLine();
+    $("#live-programmer-status").textContent = "Stopping live cues and clearing all fixtures to off…";
     try {
-      if (snapshots.length) {
-        $("#live-programmer-status").textContent = "Clearing programmer to previous output…";
-        const fadeMs = effectiveProgrammer().fadeMs;
-        const restoredLights = await Promise.all(snapshots.map(async ([id, saved]) =>
-          api("/lights/" + encodeURIComponent(id), { method: "PATCH", body: programmerRestorePatch(saved, fadeMs) })));
-        const restoredById = new Map(restoredLights.map((light) => [light.id, light]));
-        state.lights = state.lights.map((light) => restoredById.get(light.id) || light);
-        state.programmerBaseline.clear();
-        renderFixtureGrid();
-        renderSetupLights();
+      const result = await api("/playback/clear", { method: "POST", body: {} });
+      state.lights = result.lights || state.lights;
+      await refreshCuePlayback();
+      renderFixtureGrid();
+      renderSetupLights();
+      renderCueList();
+      const stoppedCueCount = Number(result.releasedCueCount || 0);
+      const summary = "Programmer cleared · all fixtures off (0%) and blank" + (stoppedCueCount ? " · stopped " + stoppedCueCount + " live cue" + (stoppedCueCount === 1 ? "" : "s") : "");
+      const outputWarnings = Array.isArray(result.outputWarnings) ? result.outputWarnings : [];
+      $("#live-programmer-status").textContent = summary;
+      if (outputWarnings.length) {
+        const warning = summary + " · " + outputWarnings.join(" · ");
+        setStatus(warning, "error");
+        notify(warning + ".", "error");
       } else {
-        state.programmerBaseline.clear();
+        setStatus(summary, "success");
+        notify(summary + ".", "success");
       }
-      const active = state.scenes.find((scene) => scene.id === state.activeCueId);
-      const summary = active
-        ? state.activeCueReleased ? "Programmer cleared · Cue " + active.id + " remains killed" : "Programmer cleared · restored Cue " + active.id
-        : "Programmer cleared · restored previous live output";
-      $("#live-programmer-status").textContent = snapshots.length ? summary : "Programmer clear · no unrecorded output to restore";
-      setStatus(summary, "success");
-      notify(snapshots.length ? summary + "." : "Programmer cleared; output was already at its stored look.", "success");
     } catch (error) {
       $("#live-programmer-status").textContent = "Clear failed · retry Clear";
       handleError(error);
@@ -3334,14 +3365,13 @@
       notify("This programmer target is waiting for phones to join.", "error");
       return;
     }
-    captureProgrammerBaseline();
     try {
       const program = effectiveProgrammer();
       const programmedTargets = targetIds();
       const useBatch = program.pattern === "multi-chase" || program.pattern === "color-chase" || Boolean(program.layers?.length) || state.programmer.mediaTouched;
       const result = useBatch
         ? await api("/lights/batch", { method: "POST", body: { ids: programmedTargets, state: program, direction: $("#program-direction").value } })
-        : await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: true } });
+        : await api("/lights/chase", { method: "POST", body: { ids: programmedTargets, color: program.color, speed: program.speed, fadeMs: program.fadeMs, direction: $("#program-direction").value, on: program.on } });
       state.lights = result.lights || state.lights;
       state.timecodeConsole?.recordProgrammerSnapshot(program, programmedTargets);
       renderFixtureGrid();
@@ -3532,6 +3562,17 @@
     if (targetMode === "guests") return state.lights.filter((light) => light.guest);
     return state.lights;
   }
+  function mergeCueTargets(existingIds, incomingIds) {
+    // Dynamic "all" already contains every selected fixture; keep its future-join behavior.
+    if (existingIds === "all" || incomingIds === "all") return "all";
+    const resolve = (ids) => ids === "guests"
+      ? state.lights.filter((light) => light.guest).map((light) => light.id)
+      : Array.isArray(ids) ? ids : [];
+    const merged = [...new Set([...resolve(existingIds), ...resolve(incomingIds)])];
+    // Keep the dynamic guest target if it is the complete merged target.
+    if (existingIds === "guests" && incomingIds === "guests") return "guests";
+    return merged;
+  }
   function openCueUpdateDialog(scene) {
     const dialog = $("#cue-update-dialog");
     dialog.dataset.resourceType = "cue";
@@ -3654,7 +3695,7 @@
     }
     try {
       const cueState = getStoredCueState(cueTargetLights(targetMode, selectedTargets));
-      if (!state.programmerAttributes.has("intensity") || !Object.hasOwn(cueState, "brightness")) delete cueState.on;
+      if ((!state.programmerAttributes.has("intensity") || !Object.hasOwn(cueState, "brightness")) && cueState.on !== false) delete cueState.on;
       const result = await api("/scenes/" + encodeURIComponent(scene.id), {
         method: "PATCH",
         body: {
@@ -3662,7 +3703,9 @@
           ...readCueMetadata(true),
           state: cueState,
           stateMode: mode,
-          ids: targetMode === "selected" ? selectedTargets : targetMode,
+          ids: mode === "merge"
+            ? mergeCueTargets(scene.ids, targetMode === "selected" ? selectedTargets : targetMode)
+            : targetMode === "selected" ? selectedTargets : targetMode,
           scaleEffect: $("#cue-scale-effect").checked,
           ...(state.programmerAttributes.has("effect") ? { effectDirection: $("#program-direction").value } : {}),
         },
@@ -3671,7 +3714,7 @@
       await loadScenes();
       notify(mode === "replace"
         ? "Cue " + scene.id + " overwritten with the selected programmer attributes. Unselected output attributes were removed."
-        : "Cue " + scene.id + " updated by merging selected programmer attributes; other saved attributes were preserved.", "success");
+        : "Cue " + scene.id + " merged. Existing fixture targets and unselected saved attributes were preserved.", "success");
     } catch (error) { handleError(error); }
   }
   async function updateCueFade(cueId, input) {
@@ -3748,7 +3791,6 @@
       const result = await api("/scenes/" + encodeURIComponent(scene.id) + "/release", { method: "POST", body: {} });
       const releasedById = new Map((result.lights || []).map((light) => [light.id, light]));
       state.lights = state.lights.map((light) => releasedById.get(light.id) || light);
-      state.programmerBaseline.clear();
       state.footerActiveCueReleased = true;
       if (scene.stackId === state.activeCueStackId) state.activeCueReleased = true;
       try {
@@ -3770,6 +3812,13 @@
   }
   async function runCue(scene) {
     try {
+      if (state.liveApplyTimer) window.clearTimeout(state.liveApplyTimer);
+      state.liveApplyTimer = null;
+      state.liveApplyQueued = false;
+      if (state.liveApplyInFlight) {
+        $("#live-programmer-status").textContent = "Waiting for programmer output before cue…";
+        await state.liveApplySettled;
+      }
       const recordPosition = state.timecodeConsole?.shouldRecordLiveCue()
         ? state.timecodeConsole.getLiveRecordPosition()
         : null;
@@ -3785,7 +3834,6 @@
       state.activeCueReleased = false;
       state.footerActiveCueId = scene.id;
       state.footerActiveCueReleased = false;
-      state.programmerBaseline.clear();
       try { window.localStorage.setItem("webglow.active-cue", scene.id); } catch {}
       try { window.localStorage.removeItem("webglow.active-cue-released"); } catch {}
       renderFixtureGrid();
@@ -4174,6 +4222,7 @@
       state.metricsTimer = window.setInterval(() => {
         void loadMetrics();
         void loadHistory(!$("#command-history-panel").hidden).catch(handleError);
+        if (document.querySelector('[data-settings-tab].active')?.dataset.settingsTab === "network") void loadNetworkLogs().catch(handleError);
       }, 15000);
       if (state.rosterTimer) window.clearInterval(state.rosterTimer);
       state.rosterTimer = window.setInterval(() => {
@@ -4190,6 +4239,7 @@
   function renderSettingsCategory(category) {
     document.querySelectorAll("[data-settings-tab]").forEach((tab) => tab.classList.toggle("active", tab.dataset.settingsTab === category));
     document.querySelectorAll("[data-settings-category]").forEach((panel) => { panel.hidden = panel.dataset.settingsCategory !== category; });
+    if (category === "network") void loadNetworkLogs().catch(handleError);
   }
   async function exportShowfile() {
     const includeMedia = $("#showfile-include-media").checked;
@@ -4249,9 +4299,29 @@
   }
   function getStoredCueState(lights = selectedLights()) {
     const value = effectiveProgrammer();
-    const stored = { on: true, fadeMs: value.fadeMs };
+    const stored = { fadeMs: value.fadeMs };
     const capabilities = programmerCapabilities(lights);
-    if (state.programmerAttributes.has("intensity") && capabilities.intensity) stored.brightness = value.brightness;
+    const allTargetsOff = lights.length > 0 && lights.every((light) => !light.state.on);
+    const canStoreIntensity = state.programmerAttributes.has("intensity") && capabilities.intensity;
+    if (canStoreIntensity) {
+      // A switched-off single fixture keeps its last dimmer level. Record that
+      // level along with on:false so the cue can recall the off state without
+      // throwing away the frontlight's stored intensity.
+      const rememberedLevel = lights.length === 1 && !lights[0].state.on && !state.programmer.brightnessTouched
+        ? lights[0].state.brightness
+        : undefined;
+      const brightness = rememberedLevel ?? value.brightness;
+      stored.on = Boolean(value.on && !allTargetsOff && brightness > 0);
+      stored.brightness = brightness;
+    } else if (!value.on || allTargetsOff) {
+      // Off is a universal fixture state. Preserve it even when the intensity
+      // attribute is not selected or a fixture profile is still unresolved.
+      const rememberedLevel = lights.length === 1 && !lights[0].state.on && !state.programmer.brightnessTouched
+        ? lights[0].state.brightness
+        : undefined;
+      stored.on = false;
+      stored.brightness = rememberedLevel ?? value.brightness;
+    }
     if (state.programmerAttributes.has("colour") && capabilities.color) stored.color = value.color;
     if (state.programmerAttributes.has("effect") && capabilities.effects) {
       stored.pattern = value.pattern;
@@ -4272,10 +4342,12 @@
   }
   function setProgrammerInputs(value = {}) {
     const programFadeMs = Number($("#program-fade").value);
+    const brightness = Number.isFinite(value.brightness) ? value.brightness : 0;
     state.programmer = {
-      on: true,
-      brightness: Number.isFinite(value.brightness) ? value.brightness : 80,
-      color: value.color || "#FFFFFF",
+      on: value.on === false ? false : brightness > 0,
+      brightness,
+      brightnessTouched: Number.isFinite(value.brightness),
+      color: value.color || "#000000",
       colors: Array.isArray(value.colors) && value.colors.length >= 2 ? value.colors : ["#2EA8FF", "#FF3D81", "#FFD447"],
       colorTransition: value.colorTransition === "ramp" ? "ramp-up" : (["snap", "fade", "ramp-up", "ramp-down"].includes(value.colorTransition) ? value.colorTransition : "snap"),
       colorTransitions: Array.isArray(value.colorTransitions) && value.colorTransitions.length >= 2
@@ -4283,10 +4355,10 @@
         : Array(Math.min(8, Math.max(2, Array.isArray(value.colors) ? value.colors.length : 3))).fill(value.colorTransition === "ramp" ? "ramp-up" : (["snap", "fade", "ramp-up", "ramp-down"].includes(value.colorTransition) ? value.colorTransition : "snap")),
       colorStepMs: Number.isFinite(value.colorStepMs) ? value.colorStepMs : 750,
       pattern: value.pattern || "solid",
-      speed: Number.isFinite(value.speed) ? value.speed : 50,
+      speed: Number.isFinite(value.speed) ? value.speed : 0,
       fadeMs: Number.isFinite(programFadeMs) ? programFadeMs : 1000,
       layers: Array.isArray(value.layers) ? value.layers.map((layer) => ({ ...layer })) : [],
-      mediaOpacity: Number.isFinite(value.mediaOpacity) ? value.mediaOpacity : 100,
+      mediaOpacity: Number.isFinite(value.mediaOpacity) ? value.mediaOpacity : 0,
       mediaTouched: value.mediaUrl !== undefined || value.mediaKind !== undefined,
       ...(value.mediaUrl === undefined ? {} : { mediaUrl: value.mediaUrl }),
       ...(value.mediaKind === undefined ? {} : { mediaKind: value.mediaKind }),
@@ -4425,6 +4497,41 @@
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, { passive: false });
   document.querySelectorAll("[data-settings-tab]").forEach((tab) => tab.addEventListener("click", () => renderSettingsCategory(tab.dataset.settingsTab)));
+  $("#network-settings-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const values = {
+      networkHost: $("#network-host").value.trim(),
+      networkPort: Number($("#network-port").value),
+      httpsPort: Number($("#https-port").value),
+      allowedClientNetworks: $("#allowed-client-networks").value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean),
+      allowedOrigins: $("#allowed-origins").value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean),
+      wledRequestTimeoutMs: Number($("#wled-request-timeout").value),
+    };
+    const activeServer = state.settings.server || {};
+    const restartRequired = values.networkHost !== activeServer.host || values.networkPort !== activeServer.port || values.httpsPort !== activeServer.https?.port;
+    const status = $("#network-settings-status");
+    status.textContent = "Saving…";
+    try {
+      const result = await api("/settings", { method: "PATCH", body: values });
+      state.settings = { ...state.settings, ...result };
+      if (state.settings.server) {
+        state.settings.server.corsOrigin = values.allowedOrigins.length ? values.allowedOrigins.join(", ") : state.settings.server.corsOrigin;
+        state.settings.server.restartRequired = restartRequired;
+      }
+      renderServerDetails(state.metrics);
+      status.textContent = restartRequired ? "Saved. Restart WebGlow to apply listener address or port changes." : "Saved. Access rules and WLED timeout are active now.";
+      notify(restartRequired ? "Network settings saved; restart WebGlow to apply listener changes." : "Network access and WLED settings saved.", "success");
+      await loadNetworkLogs();
+    } catch (error) {
+      status.textContent = "";
+      handleError(error);
+    }
+  });
+  $("#network-logs-refresh").addEventListener("click", () => { void loadNetworkLogs().catch(handleError); });
+  $("#network-logs-clear").addEventListener("click", async () => {
+    try { await api("/network/logs", { method: "DELETE" }); await loadNetworkLogs(); }
+    catch (error) { handleError(error); }
+  });
   async function sendArtNetDiscovery() {
     const result = await api("/artnet/discover", { method: "POST" });
     await loadDmxSetup();

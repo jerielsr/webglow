@@ -41,24 +41,7 @@ function directedBroadcastAddress(address: string, netmask: string | undefined):
   if (!netmask || !isIPv4(address) || !isIPv4(netmask)) return undefined;
   const ip = ipv4Number(address);
   const mask = ipv4Number(netmask);
-  const hostBits = (~mask) >>> 0;
-  if (hostBits <= 1) return undefined;
-  const broadcast = ipv4String(((ip & mask) | hostBits) >>> 0);
-  return broadcast === '255.255.255.255' || broadcast === address ? undefined : broadcast;
-}
-
-function artNetBroadcastAddresses(selectedInterface?: string): string[] {
-  const destinations = new Set<string>();
-  for (const [name, entries] of Object.entries(networkInterfaces())) {
-    if (selectedInterface && name !== selectedInterface) continue;
-    for (const entry of entries ?? []) {
-      const isIpv4 = entry.family === 'IPv4' || (entry.family as string | number) === 4;
-      if (!isIpv4 || entry.internal || !isIPv4(entry.address) || entry.address.startsWith('169.254.')) continue;
-      const broadcast = directedBroadcastAddress(entry.address, entry.netmask);
-      if (broadcast) destinations.add(broadcast);
-    }
-  }
-  return [...destinations].sort();
+  return ipv4String(((ip & mask) | (~mask >>> 0)) >>> 0);
 }
 
 export function listArtNetNetworkInterfaces(): ArtNetNetworkInterface[] {
@@ -151,9 +134,6 @@ function localNetworkError(error: unknown, selectedInterface = 'Automatic routin
   }
   if (code === 'ENETUNREACH') {
     return `The operating system has no network route to ${destination ?? 'the fixture'} from ${selectedInterface}. Choose the host interface on the fixture's network, and check the fixture address and venue routing. (${message})`;
-  }
-  if (code === 'EADDRINUSE') {
-    return `Art-Net needs UDP port ${ARTNET_UDP_PORT} as both the source and destination port, but the host could not bind it on ${selectedInterface}. Close another WebGlow instance or Art-Net controller and retry. (${message})`;
   }
   if (/EACCES|EPERM|operation not permitted/i.test(message)) {
     return `macOS or the host operating system denied local-network access. Allow WebGlow in Privacy & Security → Local Network, then retry. (${message})`;
@@ -288,10 +268,11 @@ export class ArtNetOutput {
       const selected = selectedInterface === ARTNET_AUTO_INTERFACE
         ? undefined
         : listArtNetNetworkInterfaces().find((item) => item.name === selectedInterface);
-      const destinations = artNetBroadcastAddresses(selectedInterface === ARTNET_AUTO_INTERFACE ? undefined : selectedInterface);
-      if (!destinations.length) {
-        throw new Error('No usable directed-broadcast address is available on the selected network interface.');
-      }
+      const destinations = [...new Set([
+        ...(selected?.broadcastAddress ? [selected.broadcastAddress] : []),
+        '255.255.255.255',
+        '2.255.255.255',
+      ])];
       socket.setBroadcast(true);
       const packet = createArtPollPacket();
       for (const destination of destinations) await this.sendPacket(socket, packet, destination);
@@ -400,8 +381,7 @@ export class ArtNetOutput {
           else this.lastError = localNetworkError(error, this.selectedInterfaceLabel());
         };
         socket.on('error', onError);
-        // Art-Net requires UDP 6454 as both the source and destination port.
-        socket.bind({ address: bindAddress, port: ARTNET_UDP_PORT }, () => {
+        socket.bind({ address: bindAddress, port: 0 }, () => {
           try {
             socket.setBroadcast(true);
             bound = true;

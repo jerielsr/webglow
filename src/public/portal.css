@@ -1227,6 +1227,16 @@ button.cue-number:focus-visible { outline: 2px solid #80cfff; outline-offset: 2p
 .permission-guidance p { margin: .55rem 0 0; }
 .settings-control { display: grid; gap: .4rem; padding: .8rem; color: rgb(219 232 255 / 72%); font-size: .75rem; }
 .settings-control select, #seat-sections { min-height: 2.5rem; padding: .55rem .7rem; border: 1px solid rgb(145 204 255 / 22%); border-radius: .65rem; color: #edf6ff; background: rgb(4 10 23 / 65%); font: inherit; }
+.network-settings-form textarea { width: 100%; min-height: 4.4rem; padding: .55rem .7rem; border: 1px solid #365260; border-radius: .35rem; background: #0d1920; color: #edf6ff; font: .78rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+.network-logs { display: grid; gap: .42rem; max-height: 30rem; padding: .7rem .8rem; overflow: auto; }
+.network-log-entry { min-width: 0; padding: .65rem .72rem; border: 1px solid rgb(255 255 255 / 9%); border-radius: .65rem; background: rgb(255 255 255 / 3%); }
+.network-log-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .3rem .8rem; color: rgb(220 233 255 / 55%); font-size: .64rem; }
+.network-log-level { font-size: .62rem; letter-spacing: .08em; }
+.network-log-level.info { color: #9bd8ff; }
+.network-log-level.warn { color: #ffd086; }
+.network-log-level.error { color: #ff9898; }
+.network-log-message { margin: .3rem 0 .18rem; color: #edf6ff; font-size: .75rem; }
+.network-log-detail { color: rgb(220 233 255 / 55%); font-size: .62rem; overflow-wrap: anywhere; }
 .settings-easter-egg { display: flex; justify-content: flex-end; align-items: center; gap: .55rem; margin: .7rem .1rem; color: rgb(219 232 255 / 60%); font-size: .7rem; }
 .settings-easter-egg { flex-wrap: wrap; }
 .settings-easter-egg button { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }

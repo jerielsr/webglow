@@ -690,8 +690,7 @@ test('adds and drives a WLED fixture through its JSON API', async () => {
     });
     assert.equal(updated.statusCode, 200);
     const command = JSON.parse(calls.at(-1).init.body);
-    assert.equal(command.seg[0].on, true);
-    assert.equal(Object.hasOwn(command, 'on'), false);
+    assert.equal(command.on, true);
     assert.equal(command.tt, 10);
     assert.deepEqual(command.seg[0].col, [[255, 0, 170], [0, 0, 0], [0, 0, 0]]);
     assert.equal(command.seg[0].fx, 1);

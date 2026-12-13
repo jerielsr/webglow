@@ -44,22 +44,35 @@ async function startWebGlow() {
   const dataDirectory = app.getPath("userData");
   const networkAddress = findLanAddress();
   process.env.DATA_DIR = dataDirectory;
-  process.env.HOST = "0.0.0.0";
+  const environmentHost = process.env.HOST?.trim();
+  const environmentHttpsPort = process.env.WEBGLOW_HTTPS_PORT?.trim();
+  const environmentHttpsPublicPort = process.env.WEBGLOW_HTTPS_PUBLIC_PORT?.trim() || process.env.WEBGLOW_HTTPS_HOST_PORT?.trim();
+  process.env.HOST ||= "0.0.0.0";
   process.env.WEBGLOW_HTTPS_ENABLED ||= "true";
   process.env.WEBGLOW_HTTPS_PORT ||= "18443";
   process.env.WEBGLOW_HTTPS_PUBLIC_PORT ||= process.env.WEBGLOW_HTTPS_HOST_PORT || process.env.WEBGLOW_HTTPS_PORT;
   const httpsEnabled = !["false", "0", "no", "off"].includes(process.env.WEBGLOW_HTTPS_ENABLED.toLowerCase());
-  const publicPort = httpsEnabled ? process.env.WEBGLOW_HTTPS_PUBLIC_PORT : process.env.PORT || "1828";
-  process.env.WEBGLOW_PUBLIC_URL ||= `${httpsEnabled ? "https" : "http"}://${networkAddress}:${publicPort}`;
 
   const appPath = app.getAppPath();
-  const [{ buildApp }, { getConfig }, { prepareHttpsListener }, { WledClient }] = await Promise.all([
+  const [{ buildApp }, { getConfig }, { prepareHttpsListener }, { WledClient }, { readSavedNetworkListenerSettings }] = await Promise.all([
     import(pathToFileURL(path.join(appPath, "dist", "app.js")).href),
     import(pathToFileURL(path.join(appPath, "dist", "config.js")).href),
     import(pathToFileURL(path.join(appPath, "dist", "https.js")).href),
     import(pathToFileURL(path.join(appPath, "dist", "wled-client.js")).href),
+    import(pathToFileURL(path.join(appPath, "dist", "settings-store.js")).href),
   ]);
-  const config = getConfig();
+  const configured = getConfig();
+  const savedNetwork = await readSavedNetworkListenerSettings(configured.settingsFile);
+  const config = {
+    ...configured,
+    ...(!environmentHost && savedNetwork.host ? { host: savedNetwork.host } : {}),
+    ...(!process.env.PORT && savedNetwork.port ? { port: savedNetwork.port } : {}),
+    ...(!environmentHttpsPort && savedNetwork.httpsPort ? { httpsPort: savedNetwork.httpsPort } : {}),
+    ...(!environmentHttpsPublicPort && savedNetwork.httpsPort ? { httpsPublicPort: savedNetwork.httpsPort } : {}),
+  };
+  if (config.httpsEnabled && config.port === config.httpsPort) throw new Error("The saved HTTPS port must differ from the saved HTTP port.");
+  const publicPort = config.httpsEnabled ? config.httpsPublicPort : config.port;
+  process.env.WEBGLOW_PUBLIC_URL ||= `${config.httpsEnabled ? "https" : "http"}://${networkAddress}:${publicPort}`;
   // Use Chromium's network stack for WLED requests in the desktop app. It
   // follows macOS/Electron proxy and interface configuration, unlike Node's
   // built-in fetch implementation. The standalone Node server still uses the

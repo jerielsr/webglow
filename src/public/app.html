@@ -106,36 +106,36 @@
             </div>
             <p id="programmer-capability-note" class="console-copy programmer-capability-note" hidden>This fixture profile only supports dimmer intensity; colour and effect controls are unavailable.</p>
             <div class="programmer-attributes">
-              <label id="programmer-speed-control" class="console-fader">
+              <label id="programmer-brightness-control" class="console-fader">
                 <span>Dimmer</span>
-                <input id="program-brightness" type="range" min="0" max="100" value="80" />
-                <output id="program-brightness-output">80%</output>
+                <input id="program-brightness" type="range" min="0" max="100" value="0" />
+                <output id="program-brightness-output">0%</output>
               </label>
-              <label class="console-fader">
+              <label id="programmer-speed-control" class="console-fader">
                 <span>Speed</span>
-                <input id="program-speed" type="range" min="0" max="100" value="50" />
-                <output id="program-speed-output">50%</output>
+                <input id="program-speed" type="range" min="0" max="100" value="0" />
+                <output id="program-speed-output">0%</output>
               </label>
               <div id="programmer-colour-controls" class="colour-and-chase">
                 <div class="program-color-picker" aria-label="Programmer colour picker">
                   <div class="program-color-picker-heading">
-                    <label class="program-color-swatch"><span>Colour</span><input id="program-colour" type="color" value="#FFFFFF" /></label>
+                    <label class="program-color-swatch"><span>Colour</span><input id="program-colour" type="color" value="#000000" /></label>
                     <span id="program-color-preview" class="program-color-preview" aria-hidden="true"></span>
-                    <output id="program-color-hex" class="program-color-hex" aria-live="polite">#FFFFFF</output>
+                    <output id="program-color-hex" class="program-color-hex" aria-live="polite">#000000</output>
                     <div class="program-color-model" role="group" aria-label="Colour model">
                       <button class="active" type="button" data-color-mode="rgb" aria-pressed="true">RGB</button>
                       <button type="button" data-color-mode="hsi" aria-pressed="false">HSI</button>
                     </div>
                   </div>
                   <div id="program-color-rgb" class="program-color-controls" data-color-controls="rgb">
-                    <label class="program-color-channel"><span><b>R</b><small>Red</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="red" aria-label="Red channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="red" aria-label="Red channel value" /></label>
-                    <label class="program-color-channel"><span><b>G</b><small>Green</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="green" aria-label="Green channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="green" aria-label="Green channel value" /></label>
-                    <label class="program-color-channel"><span><b>B</b><small>Blue</small></span><input type="range" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel slider" /><input type="number" min="0" max="255" step="1" value="255" data-color-channel="blue" aria-label="Blue channel value" /></label>
+                    <label class="program-color-channel"><span><b>R</b><small>Red</small></span><input type="range" min="0" max="255" step="1" value="0" data-color-channel="red" aria-label="Red channel slider" /><input type="number" min="0" max="255" step="1" value="0" data-color-channel="red" aria-label="Red channel value" /></label>
+                    <label class="program-color-channel"><span><b>G</b><small>Green</small></span><input type="range" min="0" max="255" step="1" value="0" data-color-channel="green" aria-label="Green channel slider" /><input type="number" min="0" max="255" step="1" value="0" data-color-channel="green" aria-label="Green channel value" /></label>
+                    <label class="program-color-channel"><span><b>B</b><small>Blue</small></span><input type="range" min="0" max="255" step="1" value="0" data-color-channel="blue" aria-label="Blue channel slider" /><input type="number" min="0" max="255" step="1" value="0" data-color-channel="blue" aria-label="Blue channel value" /></label>
                   </div>
                   <div id="program-color-hsi" class="program-color-controls" data-color-controls="hsi" hidden>
                     <label class="program-color-channel"><span><b>H</b><small>Hue · °</small></span><input class="program-color-hue" type="range" min="0" max="359" step="1" value="0" data-color-channel="hue" aria-label="Hue slider" /><input type="number" min="0" max="359" step="1" value="0" data-color-channel="hue" aria-label="Hue in degrees" /></label>
                     <label class="program-color-channel"><span><b>S</b><small>Saturation</small></span><input type="range" min="0" max="100" step="1" value="0" data-color-channel="saturation" aria-label="Saturation slider" /><input type="number" min="0" max="100" step="1" value="0" data-color-channel="saturation" aria-label="Saturation percentage" /></label>
-                    <label class="program-color-channel"><span><b>I</b><small>Intensity</small></span><input type="range" min="0" max="100" step="1" value="100" data-color-channel="intensity" aria-label="Intensity slider" /><input type="number" min="0" max="100" step="1" value="100" data-color-channel="intensity" aria-label="Intensity percentage" /></label>
+                    <label class="program-color-channel"><span><b>I</b><small>Intensity</small></span><input type="range" min="0" max="100" step="1" value="0" data-color-channel="intensity" aria-label="Intensity slider" /><input type="number" min="0" max="100" step="1" value="0" data-color-channel="intensity" aria-label="Intensity percentage" /></label>
                   </div>
                 </div>
                 <button id="multi-chase-toggle" class="multi-chase-trigger" type="button" aria-pressed="false" title="Add colours to a chase"><span aria-hidden="true">＋</span><span>Add colours</span></button>
@@ -177,7 +177,7 @@
               <div class="console-panel-heading"><div><p>Programmer effect</p><h2 id="visual-layers-title">Screen look</h2></div><span id="visual-layer-count" class="console-count">0 layers</span></div>
               <p class="console-copy">Layer a GIF, image, video, or procedural pattern over the live output. Screen looks follow the selected fixtures and are stored with a cue. They run on WebGlow browser displays; WLED fixtures receive the base colour and lighting effect.</p>
               <div class="visual-media-programmer">
-                <div class="visual-media-heading"><div><strong>Media layer</strong><span id="program-media-status">No media selected</span></div><label class="media-opacity-control">Opacity <output id="program-media-opacity-output">100%</output><input id="program-media-opacity" type="range" min="0" max="100" value="100" aria-label="Media layer opacity" /></label></div>
+                <div class="visual-media-heading"><div><strong>Media layer</strong><span id="program-media-status">No media selected</span></div><label class="media-opacity-control">Opacity <output id="program-media-opacity-output">0%</output><input id="program-media-opacity" type="range" min="0" max="100" value="0" aria-label="Media layer opacity" /></label></div>
                 <form id="media-upload-form" class="console-form media-upload-form"><label>Add image, GIF, or silent video<input id="media-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" required /></label><button class="console-button go-button" type="submit">Upload media</button></form>
                 <div class="media-program-toolbar"><span id="media-storage" class="console-count">0 B stored</span><button id="apply-media" class="console-button go-button" type="button" disabled>Use selected media</button><button id="clear-media" class="console-button subtle-button" type="button">Clear media layer</button></div>
                 <div id="media-library" class="media-library" aria-label="Media library"></div>
@@ -471,6 +471,7 @@
             <button type="button" data-settings-tab="history">History &amp; media</button>
             <button type="button" data-settings-tab="showfile">Showfile</button>
             <button type="button" data-settings-tab="server">Server &amp; API</button>
+            <button type="button" data-settings-tab="network">Networking &amp; logs</button>
             <button type="button" data-settings-tab="account">Account</button>
           </nav>
           <div class="settings-grid">
@@ -541,6 +542,23 @@
             <dl id="server-details" class="console-details"></dl>
             <p id="https-trust-note" class="console-copy">HTTPS certificates protect traffic in transit. A certificate generated by WebGlow is not automatically trusted by phones or browsers.</p>
             <a id="download-https-ca" class="console-button subtle-button" href="/api/v1/https/ca" hidden>Download WebGlow CA certificate</a>
+          </section>
+          <section class="console-panel" data-settings-category="network">
+            <div class="console-panel-heading"><div><p>Network policy</p><h1>Listeners, access &amp; WLED</h1></div></div>
+            <p class="console-copy">Listener address and ports are saved for the next restart. Environment variables take precedence. Leave the client allow-list empty to allow any source IP; allowed origins control browser cross-origin access and do not replace portal sign-in or API tokens.</p>
+            <form id="network-settings-form" class="console-form network-settings-form">
+              <label>Bind address / IP <input id="network-host" type="text" placeholder="0.0.0.0" autocomplete="off" /><small>Use 0.0.0.0 for all IPv4 interfaces, localhost for this computer only, or a specific interface IP.</small></label>
+              <label>HTTP port <input id="network-port" type="number" min="1" max="65535" step="1" required /></label>
+              <label>HTTPS port <input id="https-port" type="number" min="1" max="65535" step="1" required /><small>Used when HTTPS is enabled. It must differ from the HTTP port.</small></label>
+              <label>Allowed client IPs / networks <textarea id="allowed-client-networks" rows="4" placeholder="192.168.1.0/24&#10;10.0.0.15&#10;2001:db8::4"></textarea><small>One exact IPv4/IPv6 address or IPv4 CIDR range per line. Requests are checked against the direct network peer address.</small></label>
+              <label>Allowed browser origins <textarea id="allowed-origins" rows="3" placeholder="https://controller.example"></textarea><small>One origin per line, without a path. Leave empty to use the deployment CORS setting. External integrations should use a Bearer token.</small></label>
+              <label>WLED request timeout · ms <input id="wled-request-timeout" type="number" min="500" max="30000" step="500" required /><small>Increase this for slow Wi-Fi or remote WLED devices; each request is bounded by this timeout.</small></label>
+              <div><button class="console-button go-button" type="submit">Save network settings</button><span id="network-settings-status" class="console-copy" role="status"></span></div>
+            </form>
+          </section>
+          <section class="console-panel" data-settings-category="network">
+            <div class="console-panel-heading"><div><p>Communications</p><h1>Recent network logs</h1><span class="console-copy">Last 1,000 inbound API and WLED / Art-Net diagnostics. Request bodies, query strings and credentials are excluded; logs are held in memory for this run.</span></div><div class="row-actions"><button id="network-logs-refresh" class="console-button subtle-button" type="button">Refresh logs</button><button id="network-logs-clear" class="console-button subtle-button" type="button">Clear logs</button></div></div>
+            <div id="network-logs" class="network-logs" aria-live="polite"><p class="console-copy">Loading network logs…</p></div>
           </section>
           <section class="console-panel" data-settings-category="server">
             <div class="console-panel-heading"><div><p>Display address</p><h1>Public application URL</h1></div></div>
@@ -710,7 +728,7 @@
         </aside>
       </div>
       <div class="console-footer-actions">
-        <button id="clear-programmer" class="console-button subtle-button" type="button" title="Clear programmer · Esc">Clear</button>
+        <button id="clear-programmer" class="console-button subtle-button" type="button" title="Clear programmer, stop live cues, and set all fixtures to off / 0% · Esc">Clear</button>
         <button id="kill-active-cue" class="console-button danger-button" type="button" aria-label="Kill active cue" title="Kill the active cue using its programmed fade-out" disabled>Kill cue</button>
         <button id="cue-back" class="console-button subtle-button" type="button" title="Go back one cue">Back</button>
         <button id="cue-go-next" class="console-button go-button" type="button" title="Go to the next cue">GO</button>
@@ -765,7 +783,7 @@
         <h2 id="cue-update-dialog-title">Update cue</h2>
         <p id="cue-update-dialog-summary" class="console-copy"></p>
         <div class="cue-update-choices">
-          <button id="cue-update-merge" class="cue-update-choice" type="button"><strong>Merge selected attributes</strong><span>Save active programmer attributes and preserve everything else already stored in this cue.</span></button>
+          <button id="cue-update-merge" class="cue-update-choice" type="button"><strong>Merge selected attributes</strong><span>Add the selected fixtures to this cue and preserve its existing targets and all unselected saved attributes.</span></button>
           <button id="cue-update-overwrite" class="cue-update-choice" type="button"><strong>Overwrite saved look</strong><span>Replace this cue’s output data with selected programmer attributes. Unselected output attributes are cleared.</span></button>
           <button id="cue-update-remove" class="cue-update-choice destructive" type="button"><strong>Remove selected fixtures</strong><span id="cue-update-remove-summary">Remove selected fixtures or joined phones from this cue without changing its saved look.</span></button>
         </div>

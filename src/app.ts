@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual, X509Ce
 import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
+import { isIP } from 'node:net';
 import { pipeline } from 'node:stream/promises';
 
 import cookie from '@fastify/cookie';
@@ -20,6 +21,7 @@ import { DmxProfileStore, UdmxOutput, validateArtNetFixtureConfig, validateArtNe
 import { ApiError } from './errors.js';
 import { LightStore } from './light-store.js';
 import { Metrics } from './metrics.js';
+import { NetworkLogStore } from './network-log.js';
 import { PortalAuth } from './portal-auth.js';
 import { SceneStore } from './scene-store.js';
 import { SettingsStore } from './settings-store.js';
@@ -225,6 +227,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const dmxOutput = options.dmxOutput ?? new UdmxOutput();
   const artnetOutput = options.artnetOutput ?? new ArtNetOutput();
   await Promise.all([store.initialize(), settings.initialize(), scenes.initialize(), timecode.initialize(), dmxProfiles.initialize()]);
+  if (wled instanceof WledClient) wled.setTimeoutProvider(() => settings.getPublicSettings().wledRequestTimeoutMs);
   await history.initialize(settings.getPublicSettings().historyRetention);
   await mkdir(config.mediaDirectory, { recursive: true });
   for (const preset of BUILT_IN_MEDIA_PRESETS) {
@@ -238,11 +241,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const portalAuth = new PortalAuth(settings, config.passwordResetToken);
   const cloudflared = new CloudflaredTunnel(settings, config.port);
   const metrics = new Metrics();
+  const networkLogs = new NetworkLogStore();
   const guestConnections = new Map<string, number>();
   const guestRegistrationAttempts = new Map<string, { count: number; resetAt: number }>();
   let lastDmxOutputWarning: string | undefined;
   let lastArtNetOutputWarning: string | undefined;
   const lastWledOutputWarnings = new Map<string, string>();
+  const lastWledSuccessLogAt = new Map<string, number>();
   const wledOutputQueues = new Map<string, Promise<void>>();
   let guestOutboundWebsocketBytes = 0;
   let guestExpiryTimer: NodeJS.Timeout | undefined;
@@ -270,6 +275,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const stackOutputLayers = new Map<string, Map<string, StackOutputLayer>>();
   const stackOutputBaselines = new Map<string, LightPatch>();
   let stackOutputClock = 0;
+  let stackOutputMutationQueue: Promise<void> = Promise.resolve();
   type SequencePlaybackRun = {
     sequenceId: string;
     status: 'playing' | 'paused' | 'completed' | 'stopped';
@@ -321,6 +327,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   const app = Fastify({ logger: options.logger ?? true, trustProxy: true });
 
+  function sourceAddress(request: FastifyRequest): string {
+    return request.raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? 'unknown';
+  }
+
+  function ipv4Number(address: string): number | undefined {
+    if (isIP(address) !== 4) return undefined;
+    return address.split('.').reduce((value, part) => ((value << 8) | Number(part)) >>> 0, 0);
+  }
+
+  function matchesClientNetwork(address: string, network: string): boolean {
+    const source = address.replace(/^::ffff:/, '');
+    if (!network.includes('/')) return source.toLowerCase() === network.toLowerCase();
+    const [base, prefixText] = network.split('/');
+    const sourceNumber = ipv4Number(source);
+    const baseNumber = ipv4Number(base);
+    const prefix = Number(prefixText);
+    if (sourceNumber === undefined || baseNumber === undefined || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    return (sourceNumber & mask) === (baseNumber & mask);
+  }
+
+  app.addHook('onRequest', async (request, reply) => {
+    const allowed = settings.getPublicSettings().allowedClientNetworks;
+    if (!allowed.length || allowed.some((network) => matchesClientNetwork(sourceAddress(request), network))) return;
+    networkLogs.add({ level: 'warn', category: 'inbound', message: 'Blocked request by client network allow-list', source: sourceAddress(request), method: request.method });
+    return reply.code(403).send({ error: { code: 'client_network_blocked', message: 'This client network is not allowed to access WebGlow.' } });
+  });
+
+  app.addHook('onResponse', async (request, reply) => {
+    const route = request.routeOptions.url ?? 'unmatched';
+    if (!route.startsWith('/api/')) return;
+    if (request.method === 'GET' && ['/api/v1/metrics', '/api/v1/guests', '/api/v1/history'].includes(route) && reply.statusCode < 400) return;
+    networkLogs.add({
+      level: reply.statusCode >= 500 ? 'error' : reply.statusCode >= 400 ? 'warn' : 'info',
+      category: 'inbound',
+      message: reply.statusCode >= 400 ? 'Incoming API request failed' : 'Incoming API request',
+      source: sourceAddress(request), method: request.method, route, status: reply.statusCode,
+      durationMs: Math.max(0, Math.round(reply.elapsedTime)),
+    });
+  });
+
   function logOptionalDmxFailure(error: unknown, context: string): string {
     const message = error instanceof Error ? error.message : 'The DMX output could not be refreshed.';
     if (message !== lastDmxOutputWarning) app.log.warn({ err: error }, context);
@@ -330,7 +377,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   function logOptionalArtNetFailure(error: unknown, context: string): string {
     const message = error instanceof Error ? error.message : 'The Art-Net output could not be refreshed.';
-    if (message !== lastArtNetOutputWarning) app.log.warn({ err: error }, context);
+    if (message !== lastArtNetOutputWarning) {
+      app.log.warn({ err: error }, context);
+      networkLogs.add({ level: 'warn', category: 'artnet', message: context });
+    }
     lastArtNetOutputWarning = message;
     return message;
   }
@@ -340,27 +390,38 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     if (lastWledOutputWarnings.get(light.id) === message) return;
     lastWledOutputWarnings.set(light.id, message);
     app.log.warn({ err: error, lightId: light.id, lightName: light.name }, 'WLED fixture is unavailable; other fixture and browser outputs will continue.');
+    networkLogs.add({ level: 'warn', category: 'wled', message: `Could not send output to WLED fixture “${light.name}”.` });
   }
 
   function clearWledOutputFailure(light: LightResource): void {
     if (!lastWledOutputWarnings.delete(light.id)) return;
     app.log.info({ lightId: light.id, lightName: light.name }, 'WLED fixture output has recovered.');
+    networkLogs.add({ level: 'info', category: 'wled', message: `WLED fixture “${light.name}” is responding again.` });
   }
 
-  function queueWledOutputCommand(light: LightResource, command: () => Promise<void>): Promise<void> {
-    const previous = wledOutputQueues.get(light.id) ?? Promise.resolve();
+  function logWledOutputSuccess(light: LightResource): void {
+    const now = Date.now();
+    if (now - (lastWledSuccessLogAt.get(light.id) ?? 0) < 30_000) return;
+    lastWledSuccessLogAt.set(light.id, now);
+    networkLogs.add({ level: 'info', category: 'wled', message: `Output sent to WLED fixture “${light.name}”.` });
+  }
+
+  async function queueWledOutputCommand(lightId: string, command: () => Promise<void>): Promise<void> {
+    const light = await store.get(lightId);
+    if (!light) throw new ApiError(404, 'light_not_found', 'No light exists with ID "' + lightId + '".');
+    const previous = wledOutputQueues.get(lightId) ?? Promise.resolve();
     const pending = previous.catch(() => undefined).then(command);
-    let tracked: Promise<void>;
-    tracked = pending.then(() => {
+    wledOutputQueues.set(lightId, pending);
+    try {
+      await pending;
       clearWledOutputFailure(light);
-    }, (error: unknown) => {
+      logWledOutputSuccess(light);
+    } catch (error) {
       logWledOutputFailure(light, error);
       throw error;
-    }).finally(() => {
-      if (wledOutputQueues.get(light.id) === tracked) wledOutputQueues.delete(light.id);
-    });
-    wledOutputQueues.set(light.id, tracked);
-    return tracked;
+    } finally {
+      if (wledOutputQueues.get(lightId) === pending) wledOutputQueues.delete(lightId);
+    }
   }
 
   function sessionFor(request: FastifyRequest): { username: string } | undefined {
@@ -736,9 +797,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   /**
-   * Persist logical state first, then enqueue WLED commands independently so
-   * a slow or unavailable device cannot block browser output or other fixtures.
-   * uDMX is deliberately fail-soft and keeps its output error in DMX status.
+   * WLED is driven before its persisted state changes. uDMX is deliberately
+   * fail-soft: it is optional hardware, so state and browser lights still
+   * update when no adapter is attached; its output error stays in DMX status.
    */
   async function updateLights(updates: Array<{ id: string; patch: LightPatch }>): Promise<LightResource[]> {
     const current = await Promise.all(updates.map((update) => store.get(update.id)));
@@ -747,6 +808,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const existing = current as LightResource[];
     const normalizedUpdates = updates.map((update, index) => {
       const patch = sanitizeLightPatchForFixture(existing[index], update.patch);
+      // A zero dimmer is an off output, not an enabled device at its minimum
+      // brightness (notably on WLED, which maps on:true to a non-zero bri).
+      if ((patch.brightness ?? existing[index].state.brightness) === 0) patch.on = false;
       if (existing[index].kind === 'wled' && existing[index].wledPreset && hasOutputPatch(patch) && patch.pattern === undefined) patch.pattern = 'solid';
       return { ...update, patch };
     });
@@ -760,8 +824,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }
 
-    // One clock value is shared by all browser renderers and output drivers.
+    // One clock value is shared by all browser renderers and WLED commands.
+    // Dispatch WLED independently: a device timeout must not hold up the
+    // persisted state, DMX output, or other reachable fixtures.
     const synchronizedAt = Date.now();
+    normalizedUpdates.forEach((update, index) => {
+      const light = existing[index];
+      if (light.kind !== 'wled' || !hasOutputPatch(update.patch)) return;
+      const previous = wledOutputQueues.get(light.id) ?? Promise.resolve();
+      const pending = previous.catch(() => undefined).then(() => wled.apply(previewLight(light, update.patch), synchronizedAt))
+        .then(() => { clearWledOutputFailure(light); logWledOutputSuccess(light); })
+        .catch((error: unknown) => logWledOutputFailure(light, error));
+      wledOutputQueues.set(light.id, pending);
+      void pending.finally(() => {
+        if (wledOutputQueues.get(light.id) === pending) wledOutputQueues.delete(light.id);
+      });
+    });
 
     const dmxUpdates = normalizedUpdates.some((update, index) => existing[index].kind === 'dmx' && hasDmxOutputPatch(update.patch));
     const artnetUpdates = normalizedUpdates.some((update, index) => existing[index].kind === 'artnet' && hasDmxOutputPatch(update.patch));
@@ -811,16 +889,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       synchronizedAt,
     );
     const presetClears = normalizedUpdates.flatMap((update, index) => existing[index].kind === 'wled' && existing[index].wledPreset && hasOutputPatch(update.patch) ? [update.id] : []);
-    if (presetClears.length) await Promise.all(presetClears.map((id) => store.updateWledPreset(id, undefined)));
-    const currentLights = await Promise.all(updated.map(async (light) => await store.get(light.id) ?? light));
-    const currentById = new Map(currentLights.map((light) => [light.id, light]));
-    const clearPresetIds = new Set(presetClears);
-    normalizedUpdates.forEach((update) => {
-      const light = currentById.get(update.id);
-      if (light?.kind !== 'wled' || !hasOutputPatch(update.patch)) return;
-      void queueWledOutputCommand(light, () => wled.apply(light, synchronizedAt, clearPresetIds.has(light.id))).catch(() => undefined);
-    });
-    return currentLights;
+    if (!presetClears.length) return updated;
+    await Promise.all(presetClears.map((id) => store.updateWledPreset(id, undefined)));
+    return Promise.all(updated.map(async (light) => await store.get(light.id) ?? light));
   }
 
   async function applyDimmerAction(targetIds: 'all' | string[], input: ReturnType<typeof validateDimmerAction>): Promise<{ lights: LightResource[]; count: number }> {
@@ -926,6 +997,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     })));
   }
 
+  function withStackOutputMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = stackOutputMutationQueue.then(operation, operation);
+    stackOutputMutationQueue = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
   async function recomposeStackOutput(lightIds: string[], fadeMs?: number): Promise<LightResource[]> {
     const stacks = new Map((await scenes.listStacks()).map((stack) => [stack.id, stack]));
     const updated: LightResource[] = [];
@@ -952,7 +1029,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       for (const [field, entry] of latestByField) (composite as Record<string, unknown>)[field] = entry.value;
 
-      const baselineLevel = baseline.on === false ? 0 : Math.max(0, Math.min(100, baseline.brightness ?? 100));
+      const baselineBrightness = Math.max(0, Math.min(100, baseline.brightness ?? 100));
+      const baselineLevel = baseline.on === false ? 0 : baselineBrightness;
       const levelFor = (layer: StackOutputLayer, master: number): number | undefined => {
         const hasLevel = layer.fieldAt.has('on') || layer.fieldAt.has('brightness');
         if (!hasLevel) return undefined;
@@ -961,19 +1039,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           : layer.patch.brightness ?? (layer.patch.on === true ? 100 : baselineLevel);
         return Math.max(0, Math.min(100, raw * (master / 100)));
       };
+      const rememberedLevelFor = (layer: StackOutputLayer, master: number): number | undefined => {
+        const hasLevel = layer.fieldAt.has('on') || layer.fieldAt.has('brightness');
+        if (!hasLevel) return undefined;
+        const raw = layer.patch.brightness ?? (layer.patch.on === true ? 100 : baselineBrightness);
+        return Math.max(0, Math.min(100, raw * (master / 100)));
+      };
       const ltp = contributors
         .filter(({ stack, layer }) => stack.mixMode !== 'htp' && levelFor(layer, 100) !== undefined)
         .sort((left, right) => Math.max(right.layer.fieldAt.get('on') ?? 0, right.layer.fieldAt.get('brightness') ?? 0) - Math.max(left.layer.fieldAt.get('on') ?? 0, left.layer.fieldAt.get('brightness') ?? 0))[0];
       let level = ltp
         ? levelFor(ltp.layer, ltp.stack.master ?? 100) ?? baselineLevel
         : baselineLevel;
+      let rememberedLevel = ltp
+        ? rememberedLevelFor(ltp.layer, ltp.stack.master ?? 100) ?? baselineBrightness
+        : baselineBrightness;
       for (const { stack, layer } of contributors) {
         if (stack.mixMode !== 'htp') continue;
         const htpLevel = levelFor(layer, stack.master ?? 100);
         if (htpLevel !== undefined) level = Math.max(level, htpLevel);
+        const htpRememberedLevel = rememberedLevelFor(layer, stack.master ?? 100);
+        if (htpRememberedLevel !== undefined) rememberedLevel = Math.max(rememberedLevel, htpRememberedLevel);
       }
       composite.on = level > 0;
-      composite.brightness = level;
+      composite.brightness = level > 0 ? level : rememberedLevel;
       if (fadeMs !== undefined) composite.fadeMs = fadeMs;
       const normalized = normalizeLegacyDefaultBluePatch(light, composite);
       updated.push(...await updateLights([{ id: lightId, patch: normalized }]));
@@ -982,45 +1071,67 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return updated;
   }
 
-  async function applyStackLayerPatch(stackId: string, updates: Array<{ id: string; patch: LightPatch }>): Promise<LightResource[]> {
-    let layers = stackOutputLayers.get(stackId);
-    if (!layers) {
-      layers = new Map();
-      stackOutputLayers.set(stackId, layers);
-    }
-    for (const { id, patch } of updates) {
-      const light = await store.get(id);
-      if (!light) continue;
-      if (!stackOutputBaselines.has(id)) stackOutputBaselines.set(id, statePatchFromLight(light));
-      const current = layers.get(id) ?? { patch: {}, fieldAt: new Map<string, number>() };
-      const nextPatch: LightPatch = { ...current.patch };
-      for (const [field, value] of Object.entries(patch)) {
-        if (field === 'fadeMs' || field === 'expectedRevision') continue;
-        (nextPatch as Record<string, unknown>)[field] = value;
-        current.fieldAt.set(field, ++stackOutputClock);
+  async function recomposeStackOutputForStack(stackId: string, lightIds: string[], fadeMs?: number): Promise<LightResource[]> {
+    const generation = cueApplyGeneration.get(stackId) ?? 0;
+    return withStackOutputMutation(async () => {
+      if ((cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+      return recomposeStackOutput(lightIds, fadeMs);
+    });
+  }
+
+  async function applyStackLayerPatch(stackId: string, updates: Array<{ id: string; patch: LightPatch }>, generation: number): Promise<LightResource[]> {
+    return withStackOutputMutation(async () => {
+      if ((cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+      let layers = stackOutputLayers.get(stackId);
+      if (!layers) {
+        layers = new Map();
+        stackOutputLayers.set(stackId, layers);
       }
-      layers.set(id, { patch: nextPatch, fieldAt: current.fieldAt });
-    }
-    return recomposeStackOutput(updates.map((item) => item.id), updates[0]?.patch.fadeMs);
+      for (const { id, patch } of updates) {
+        if ((cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+        const light = await store.get(id);
+        if ((cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+        if (!light) continue;
+        if (!stackOutputBaselines.has(id)) stackOutputBaselines.set(id, statePatchFromLight(light));
+        const current = layers.get(id) ?? { patch: {}, fieldAt: new Map<string, number>() };
+        const nextPatch: LightPatch = { ...current.patch };
+        for (const [field, value] of Object.entries(patch)) {
+          if (field === 'fadeMs' || field === 'expectedRevision') continue;
+          (nextPatch as Record<string, unknown>)[field] = value;
+          current.fieldAt.set(field, ++stackOutputClock);
+        }
+        layers.set(id, { patch: nextPatch, fieldAt: current.fieldAt });
+      }
+      if ((cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+      return recomposeStackOutput(updates.map((item) => item.id), updates[0]?.patch.fadeMs);
+    });
   }
 
-  async function releaseStackOutput(stackId: string, fadeMs?: number): Promise<LightResource[]> {
-    const layers = stackOutputLayers.get(stackId);
-    if (!layers) return [];
-    const targetIds = [...layers.keys()];
-    stackOutputLayers.delete(stackId);
-    return recomposeStackOutput(targetIds, fadeMs);
+  async function releaseStackOutput(stackId: string, fadeMs?: number, generation?: number): Promise<LightResource[]> {
+    return withStackOutputMutation(async () => {
+      if (generation !== undefined && (cueApplyGeneration.get(stackId) ?? 0) !== generation) return [];
+      const layers = stackOutputLayers.get(stackId);
+      if (!layers) return [];
+      const targetIds = [...layers.keys()];
+      stackOutputLayers.delete(stackId);
+      return recomposeStackOutput(targetIds, fadeMs);
+    });
   }
 
-  async function applyCueOutput(scene: SceneResource, fadeMsOverride?: number): Promise<{ lights: LightResource[]; targetIds: string[] }> {
+  async function applyCueOutput(scene: SceneResource, fadeMsOverride?: number): Promise<{ lights: LightResource[]; targetIds: string[]; generation: number }> {
+    const generation = (cueApplyGeneration.get(scene.stackId) ?? 0) + 1;
+    cueApplyGeneration.set(scene.stackId, generation);
     const allLights = await store.list();
+    if (generation !== cueApplyGeneration.get(scene.stackId)) return { lights: allLights, targetIds: [], generation };
     const candidateIds = scene.ids === 'all'
       ? allLights.map((light) => light.id)
       : scene.ids === 'guests'
         ? allLights.filter((light) => light.guest).map((light) => light.id)
         : scene.ids;
     const orderedTargetIds = await arrangeFixtureIds(candidateIds, scene.effectDirection ?? 'forward');
+    if (generation !== cueApplyGeneration.get(scene.stackId)) return { lights: await store.list(), targetIds: [], generation };
     const existing = await Promise.all(orderedTargetIds.map((lightId) => store.get(lightId)));
+    if (generation !== cueApplyGeneration.get(scene.stackId)) return { lights: await store.list(), targetIds: [], generation };
     const missing = orderedTargetIds.filter((_, index) => !existing[index]);
     if (missing.length) throw new ApiError(409, 'cue_targets_missing', 'This cue includes lights that no longer exist.', { ids: missing });
     const targetById = new Map(existing.filter((light): light is LightResource => Boolean(light)).map((light) => [light.id, light]));
@@ -1049,18 +1160,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const baseFade = fadeMsOverride ?? basePatch.fadeMs ?? 0;
     delete basePatch.fadeMs;
     const actions = [...(Object.keys(basePatch).length ? [{ patch: { ...basePatch, fadeMs: baseFade }, delayMs: scene.delayMs ?? 0 }] : []), ...delayed];
-    const generation = (cueApplyGeneration.get(scene.stackId) ?? 0) + 1;
-    cueApplyGeneration.set(scene.stackId, generation);
     const run = async (patch: LightPatch) => {
+      if (generation !== cueApplyGeneration.get(scene.stackId)) return;
       const hasEffect = patch.pattern !== undefined && patch.pattern !== 'solid';
       await applyStackLayerPatch(scene.stackId, orderedTargetIds.map((lightId, index) => ({
         id: lightId,
         patch: normalizeLegacyDefaultBluePatch(targetById.get(lightId), { ...patch, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) }),
-      })));
+      })), generation);
     };
     const immediate = actions.filter((action) => action.delayMs === 0);
     const later = actions.filter((action) => action.delayMs > 0);
     await Promise.all(immediate.map((action) => run(action.patch)));
+    if (generation !== cueApplyGeneration.get(scene.stackId)) return { lights: await store.list(), targetIds: orderedTargetIds, generation };
     for (const action of later) {
       const timer = setTimeout(() => {
         if (generation !== cueApplyGeneration.get(scene.stackId)) return;
@@ -1068,7 +1179,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }, action.delayMs);
       timer.unref?.();
     }
-    return { lights: await store.list(), targetIds: orderedTargetIds };
+    return { lights: await store.list(), targetIds: orderedTargetIds, generation };
   }
 
   function scheduleCueFollow(stackId: string, cueId: string, delayMs: number): void {
@@ -1116,14 +1227,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     followCueTimers.delete(scene.stackId);
     followCueDueAt.delete(scene.stackId);
     pausedCueFollows.delete(scene.stackId);
-    const { lights, targetIds } = await applyCueOutput(scene, fadeMsOverride);
+    const { lights, targetIds, generation } = await applyCueOutput(scene, fadeMsOverride);
+    if ((cueApplyGeneration.get(scene.stackId) ?? 0) !== generation) return await store.list();
     activeCueByStack.set(scene.stackId, scene.id);
     lastActiveCueStackId = scene.stackId;
     releasedCueByStack.delete(scene.stackId);
     activeScalableCueId = (scene.ids === 'all' || scene.ids === 'guests') && scene.scaleEffect ? scene.id : null;
     await scenes.setActiveScalableCue(activeScalableCueId ?? undefined);
+    if ((cueApplyGeneration.get(scene.stackId) ?? 0) !== generation) return await store.list();
     await recordHistory({ action: source === 'follow' ? 'Cue follow' : 'Cue GO', summary: 'Ran Cue ' + scene.id + ' · ' + scene.name, fixtureIds: targetIds });
 
+    if ((cueApplyGeneration.get(scene.stackId) ?? 0) !== generation) return await store.list();
     if (scene.followCueId) {
       scheduleCueFollow(scene.stackId, scene.followCueId, scene.followDelayMs ?? 0);
     }
@@ -1675,8 +1789,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         followCueTimers.delete(stack.id);
         followCueDueAt.delete(stack.id);
         pausedCueFollows.delete(stack.id);
-        cueApplyGeneration.set(stack.id, (cueApplyGeneration.get(stack.id) ?? 0) + 1);
-        const released = await releaseStackOutput(stack.id, input.fadeMs);
+        const generation = (cueApplyGeneration.get(stack.id) ?? 0) + 1;
+        cueApplyGeneration.set(stack.id, generation);
+        const released = await releaseStackOutput(stack.id, input.fadeMs, generation);
         if (activeCueId) releasedCueByStack.set(stack.id, activeCueId);
         if (activeCueId && activeScalableCueId === activeCueId) {
           activeScalableCueId = null;
@@ -1688,7 +1803,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         if (input.master === undefined || !Number.isFinite(input.master) || input.master < 0 || input.master > 100) throw new ApiError(400, 'invalid_master', 'master must be a percentage from 0 to 100.');
         const updatedStack = await scenes.updateStack(stack.id, { master: input.master });
         const targetIds = [...(stackOutputLayers.get(stack.id)?.keys() ?? [])];
-        const lights = targetIds.length ? await recomposeStackOutput(targetIds) : [];
+        const lights = targetIds.length ? await recomposeStackOutputForStack(stack.id, targetIds) : [];
         return { fader, stack: updatedStack, lights };
       }
       throw new ApiError(400, 'invalid_fader_action', 'Cue-stack faders support go, back, pause, resume, release, or intensity.');
@@ -2024,9 +2139,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(multipart, { limits: { files: 1, fileSize: 40 * 1024 * 1024, fields: 2 } });
   await app.register(cookie);
   await app.register(cors, {
-    origin: config.corsOrigin,
-    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    credentials: config.corsOrigin !== '*',
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, false);
+      const allowedOrigins = settings.getPublicSettings().allowedOrigins;
+      if (allowedOrigins.length) return callback(null, allowedOrigins.includes(origin) ? origin : false);
+      if (config.corsOrigin === '*') return callback(null, '*');
+      return callback(null, config.corsOrigin.split(/[\s,]+/).includes(origin) ? origin : false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    credentials: settings.getPublicSettings().allowedOrigins.length > 0 || config.corsOrigin !== '*',
   });
   await app.register(websocket);
   await app.register(fastifyStatic, { root: config.staticRoot, prefix: '/', index: false });
@@ -2232,6 +2353,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       controllerBearerTokenConfigured: Boolean(configuredApiToken()),
       passwordResetConfigured: portalAuth.passwordResetConfigured(),
       server: {
+        host: config.host,
         port: config.port,
         https: {
           enabled: config.httpsEnabled,
@@ -2241,7 +2363,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           configuredHosts: config.tlsHosts,
           ...(localCaFingerprint ? { localCaFingerprint } : {}),
         },
-        corsOrigin: config.corsOrigin,
+        corsOrigin: publicSettings.allowedOrigins.length ? publicSettings.allowedOrigins.join(', ') : config.corsOrigin,
+        restartRequired: Boolean(
+          (publicSettings.networkHost && publicSettings.networkHost !== config.host) ||
+          (publicSettings.networkPort && publicSettings.networkPort !== config.port) ||
+          (publicSettings.httpsPort && publicSettings.httpsPort !== config.httpsPort),
+        ),
         persistence: 'DATA_DIR',
       },
     };
@@ -2319,7 +2446,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireControllerAccess(request);
     const previousRetention = settings.getPublicSettings().historyRetention;
     const body = asRecord(request.body, 'The request body');
-    rejectKeys(body, ['publicBaseUrl', 'guestRegistrationEnabled', 'historyRetention', 'guestAutoRemoveEnabled', 'guestInactivityHours', 'guestRememberHours', 'autoRefreshDevices', 'seatSections', 'virtualSubsectionsEnabled', 'virtualSubsectionsCount', 'fixtureSortMode', 'fixtureOrder', 'fixturePages', 'guestControlMode', 'artnetInterface']);
+    rejectKeys(body, ['publicBaseUrl', 'guestRegistrationEnabled', 'historyRetention', 'guestAutoRemoveEnabled', 'guestInactivityHours', 'guestRememberHours', 'autoRefreshDevices', 'seatSections', 'virtualSubsectionsEnabled', 'virtualSubsectionsCount', 'fixtureSortMode', 'fixtureOrder', 'fixturePages', 'guestControlMode', 'artnetInterface', 'networkHost', 'networkPort', 'httpsPort', 'allowedClientNetworks', 'allowedOrigins', 'wledRequestTimeoutMs']);
     if (!Object.keys(body).length) {
       throw new ApiError(400, 'invalid_request', 'Provide a setting to update.');
     }
@@ -2375,6 +2502,55 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (body.artnetInterface !== ARTNET_AUTO_INTERFACE && !listArtNetNetworkInterfaces().some((item) => item.name === body.artnetInterface)) {
         throw new ApiError(400, 'artnet_interface_unavailable', `Network interface "${body.artnetInterface}" is not currently available.`, { field: 'artnetInterface' });
       }
+    }
+    if (body.networkHost !== undefined && (typeof body.networkHost !== 'string' || !(body.networkHost === 'localhost' || isIP(body.networkHost) > 0))) {
+      throw new ApiError(400, 'invalid_request', 'networkHost must be localhost or a valid IPv4/IPv6 bind address.', { field: 'networkHost' });
+    }
+    for (const field of ['networkPort', 'httpsPort'] as const) {
+      const value = body[field];
+      if (value !== undefined && (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 65535)) {
+        throw new ApiError(400, 'invalid_request', `${field} must be an integer from 1 to 65535.`, { field });
+      }
+    }
+    const candidateHttpPort = (body.networkPort as number | undefined) ?? settings.getPublicSettings().networkPort ?? config.port;
+    const candidateHttpsPort = (body.httpsPort as number | undefined) ?? settings.getPublicSettings().httpsPort ?? config.httpsPort;
+    if (config.httpsEnabled && candidateHttpPort === candidateHttpsPort) {
+      throw new ApiError(400, 'invalid_request', 'The HTTP and HTTPS ports must be different.', { field: 'networkPort' });
+    }
+    let allowedClientNetworks: string[] | undefined;
+    if (body.allowedClientNetworks !== undefined) {
+      if (!Array.isArray(body.allowedClientNetworks) || body.allowedClientNetworks.length > 128 || !body.allowedClientNetworks.every((item) => typeof item === 'string')) {
+        throw new ApiError(400, 'invalid_request', 'allowedClientNetworks must be a list of up to 128 IPv4/IPv6 addresses or IPv4 CIDR ranges.', { field: 'allowedClientNetworks' });
+      }
+      allowedClientNetworks = [...new Set((body.allowedClientNetworks as string[]).map((item) => item.trim()).filter(Boolean))];
+      if (allowedClientNetworks.some((item) => {
+        const [address, prefix] = item.split('/');
+        if (isIP(address) === 0 || item.length > 64 || (prefix !== undefined && (isIP(address) !== 4 || !/^\d{1,2}$/.test(prefix) || Number(prefix) > 32))) return true;
+        return false;
+      })) {
+        throw new ApiError(400, 'invalid_request', 'Use exact IPv4/IPv6 addresses or IPv4 CIDR ranges such as 192.168.1.0/24.', { field: 'allowedClientNetworks' });
+      }
+    }
+    let allowedOrigins: string[] | undefined;
+    if (body.allowedOrigins !== undefined) {
+      if (!Array.isArray(body.allowedOrigins) || body.allowedOrigins.length > 64 || !body.allowedOrigins.every((item) => typeof item === 'string')) {
+        throw new ApiError(400, 'invalid_request', 'allowedOrigins must be a list of up to 64 HTTP/HTTPS origins.', { field: 'allowedOrigins' });
+      }
+      allowedOrigins = [];
+      for (const item of body.allowedOrigins as string[]) {
+        const origin = item.trim();
+        if (!origin) continue;
+        let parsed: URL;
+        try { parsed = new URL(origin); } catch { throw new ApiError(400, 'invalid_request', `Invalid allowed origin: ${origin}`, { field: 'allowedOrigins' }); }
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+          throw new ApiError(400, 'invalid_request', 'Allowed origins must be origin-only HTTP or HTTPS URLs, for example https://controller.example.', { field: 'allowedOrigins' });
+        }
+        allowedOrigins.push(parsed.origin);
+      }
+      allowedOrigins = [...new Set(allowedOrigins)];
+    }
+    if (body.wledRequestTimeoutMs !== undefined && (!Number.isInteger(body.wledRequestTimeoutMs) || (body.wledRequestTimeoutMs as number) < 500 || (body.wledRequestTimeoutMs as number) > 30_000)) {
+      throw new ApiError(400, 'invalid_request', 'wledRequestTimeoutMs must be from 500 to 30000 milliseconds.', { field: 'wledRequestTimeoutMs' });
     }
     let fixturePages: FixturePageResource[] | undefined;
     if (body.fixturePages !== undefined) {
@@ -2443,6 +2619,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       ...(fixturePages === undefined ? {} : { fixturePages }),
       ...(body.guestControlMode === undefined ? {} : { guestControlMode: body.guestControlMode as 'individual' | 'scalable' }),
       ...(body.artnetInterface === undefined ? {} : { artnetInterface: body.artnetInterface as string }),
+      ...(body.networkHost === undefined ? {} : { networkHost: body.networkHost as string }),
+      ...(body.networkPort === undefined ? {} : { networkPort: body.networkPort as number }),
+      ...(body.httpsPort === undefined ? {} : { httpsPort: body.httpsPort as number }),
+      ...(allowedClientNetworks === undefined ? {} : { allowedClientNetworks }),
+      ...(allowedOrigins === undefined ? {} : { allowedOrigins }),
+      ...(body.wledRequestTimeoutMs === undefined ? {} : { wledRequestTimeoutMs: body.wledRequestTimeoutMs as number }),
     });
     if (updated.historyRetention !== previousRetention) await history.setRetention(updated.historyRetention);
     if (body.artnetInterface !== undefined) {
@@ -2454,6 +2636,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get('/api/v1/metrics', async (request) => {
     requireControllerAccess(request);
     return metrics.snapshot();
+  });
+
+  app.get('/api/v1/network/logs', async (request) => {
+    requireControllerAccess(request);
+    const query = new URL(request.raw.url ?? '/api/v1/network/logs', 'http://webglow.local').searchParams;
+    const limit = Number(query.get('limit') ?? 200);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1_000) throw new ApiError(400, 'invalid_log_limit', 'limit must be an integer from 1 to 1000.');
+    return { entries: networkLogs.list(limit), capacity: 1_000, persisted: false };
+  });
+
+  app.delete('/api/v1/network/logs', async (request) => {
+    requireControllerAccess(request);
+    networkLogs.clear();
+    return { cleared: true };
   });
 
   app.get('/api/v1/history', async (request) => {
@@ -3457,9 +3653,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     undoTransitions.length = 0;
     redoTransitions.length = 0;
     const timestamp = Date.now();
-    const wledResults = await Promise.allSettled(fixtures.filter((light) => light.kind === 'wled').map((light) =>
-      queueWledOutputCommand(light, () => wled.apply(light, timestamp)),
-    ));
+    const wledResults = await Promise.allSettled(fixtures.filter((light) => light.kind === 'wled').map((light) => wled.apply(light, timestamp)));
     const wledFailures = wledResults.filter((result) => result.status === 'rejected').length;
     const dmxResults = await Promise.allSettled([dmxOutput.apply(fixtures, dmxProfiles.list())]);
     const dmxFailures = dmxResults.filter((result) => result.status === 'rejected').length;
@@ -3681,6 +3875,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.post('/api/v1/artnet/discover', async (request) => {
     requireControllerAccess(request);
     const result = await artnetOutput.discover(settings.getPublicSettings().artnetInterface);
+    networkLogs.add({ level: 'info', category: 'artnet', message: `Sent Art-Net discovery on ${settings.getPublicSettings().artnetInterface === ARTNET_AUTO_INTERFACE ? 'the automatically selected interface' : settings.getPublicSettings().artnetInterface}.` });
     return { ...result, status: artnetOutput.status(await store.list(), settings.getPublicSettings().artnetInterface) };
   });
 
@@ -3919,7 +4114,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
     if (inspected) {
       try {
-        await queueWledOutputCommand(updated, async () => {
+        await queueWledOutputCommand(id, async () => {
           const current = await store.get(id);
           if (!current?.wled) throw new ApiError(404, 'not_a_wled_fixture', 'The WLED fixture connection was removed.');
           await wled.clearPreset(current);
@@ -3957,7 +4152,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const body = asRecord(request.body, 'The WLED preset request');
     rejectKeys(body, ['presetId']);
     if (body.presetId === null) {
-      await queueWledOutputCommand(light, () => wled.clearPreset(light));
+      await queueWledOutputCommand(light.id, () => wled.clearPreset(light));
       await store.update(id, { pattern: 'solid' });
       const updated = await store.updateWledPreset(id, undefined);
       return { light: updated ?? await store.get(id), activePreset: null };
@@ -3969,7 +4164,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const presets = await wled.listPresets(light.wled);
     const preset = presets.find((candidate) => candidate.id === presetId);
     if (!preset) throw new ApiError(404, 'wled_preset_not_found', 'That saved preset number was not found on the WLED fixture.', { presetId });
-    await queueWledOutputCommand(light, () => wled.triggerPreset(light.wled!, preset.id));
+    await queueWledOutputCommand(light.id, () => wled.triggerPreset(light.wled!, preset.id));
     const inspected = await wled.inspect(light.wled);
     await store.update(id, {
       on: inspected.state.on,
@@ -4172,6 +4367,81 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
   });
 
+  app.post<{ Body: unknown }>('/api/v1/playback/clear', async (request) => {
+    requireControllerAccess(request);
+    const body = request.body === undefined ? {} : asRecord(request.body, 'The clear output request');
+    rejectKeys(body, []);
+
+    const stackIds = new Set([
+      ...cueApplyGeneration.keys(),
+      ...activeCueByStack.keys(),
+      ...stackOutputLayers.keys(),
+      ...followCueTimers.keys(),
+      ...followCueDueAt.keys(),
+      ...pausedCueFollows.keys(),
+    ]);
+    const releasedCueIds = new Set<string>();
+    for (const stackId of stackIds) {
+      const followTimer = followCueTimers.get(stackId);
+      if (followTimer) clearTimeout(followTimer);
+      followCueTimers.delete(stackId);
+      followCueDueAt.delete(stackId);
+      pausedCueFollows.delete(stackId);
+      cueApplyGeneration.set(stackId, (cueApplyGeneration.get(stackId) ?? 0) + 1);
+      const activeCueId = activeCueByStack.get(stackId);
+      if (activeCueId) {
+        if (releasedCueByStack.get(stackId) !== activeCueId) releasedCueIds.add(activeCueId);
+        releasedCueByStack.set(stackId, activeCueId);
+      }
+    }
+
+    const scalableCueWasActive = activeScalableCueId !== null;
+    activeScalableCueId = null;
+    const { currentLights, lights } = await withStackOutputMutation(async () => {
+      stackOutputLayers.clear();
+      stackOutputBaselines.clear();
+      const currentLights = await store.list();
+      const lights = await updateLights(currentLights.map((light) => ({
+        id: light.id,
+        patch: {
+          on: false,
+          brightness: 0,
+          color: '#000000',
+          colors: null,
+          colorTransition: 'snap',
+          colorTransitions: null,
+          pattern: 'solid',
+          speed: 0,
+          fadeMs: 0,
+          phaseOffset: 0,
+          mediaUrl: null,
+          mediaKind: null,
+          mediaOpacity: 0,
+          layers: null,
+        },
+      })));
+      return { currentLights, lights };
+    });
+    const outputWarnings: string[] = [];
+    if (scalableCueWasActive) {
+      try { await scenes.setActiveScalableCue(undefined); }
+      catch (error) {
+        app.log.error({ err: error }, 'Could not persist the cleared scalable cue state.');
+        outputWarnings.push('Could not persist the cleared scalable cue state.');
+      }
+    }
+    if (currentLights.some((light) => light.kind === 'dmx') && lastDmxOutputWarning) outputWarnings.push('DMX: ' + lastDmxOutputWarning);
+    if (currentLights.some((light) => light.kind === 'artnet') && lastArtNetOutputWarning) outputWarnings.push('Art-Net: ' + lastArtNetOutputWarning);
+    await recordHistory({
+      action: 'Batch programmer',
+      summary: 'Cleared all fixtures to off / 0%',
+      fixtureIds: lights.map((light) => light.id),
+      detail: 'on, brightness, color, effects, media, and layers cleared',
+    });
+    await recordApiLightSnapshots(request, lights, 'API output clear');
+    return { lights, count: lights.length, releasedCueCount: releasedCueIds.size, outputWarnings };
+  });
+
   app.get('/api/v1/playback/faders', async (request) => {
     requireControllerAccess(request);
     return { faders: settings.getPublicSettings().playbackFaders, stacks: await scenes.listStacks(), hits: timecode.get().hits ?? [] };
@@ -4307,7 +4577,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       stack = updated;
       const targetIds = [...(stackOutputLayers.get(stackId)?.keys() ?? [])];
       if (targetIds.length) {
-        const lights = await recomposeStackOutput(targetIds);
+        const lights = await recomposeStackOutputForStack(stackId, targetIds);
         if (body.master !== undefined) await recordApiLightSnapshots(request, lights, 'API cue stack master · ' + stack.name);
       }
     }
@@ -4325,8 +4595,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     followCueTimers.delete(stackId);
     followCueDueAt.delete(stackId);
     pausedCueFollows.delete(stackId);
-    cueApplyGeneration.set(stackId, (cueApplyGeneration.get(stackId) ?? 0) + 1);
-    await releaseStackOutput(stackId);
+    const outputGeneration = (cueApplyGeneration.get(stackId) ?? 0) + 1;
+    cueApplyGeneration.set(stackId, outputGeneration);
+    await releaseStackOutput(stackId, undefined, outputGeneration);
     const stack = await scenes.removeStack(stackId);
     if (!stack) throw new ApiError(404, 'cue_stack_not_found', 'The cue stack was not found.');
     await settings.updatePlaybackFaders(settings.getPublicSettings().playbackFaders.filter((fader) => fader.targetType !== 'stack' || fader.targetId !== stackId));
@@ -4611,7 +4882,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     // A release is a new live-output decision. Prevent delayed attribute steps
     // from the cue being killed (or any superseded cue) from firing afterward.
-    cueApplyGeneration.set(scene.stackId, (cueApplyGeneration.get(scene.stackId) ?? 0) + 1);
+    const outputGeneration = (cueApplyGeneration.get(scene.stackId) ?? 0) + 1;
+    cueApplyGeneration.set(scene.stackId, outputGeneration);
     if (activeScalableCueId === scene.id) {
       activeScalableCueId = null;
       await scenes.setActiveScalableCue(undefined);
@@ -4622,7 +4894,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     let targets: LightResource[];
     if (hasStackLayer) {
       const targetIds = [...(stackOutputLayers.get(scene.stackId)?.keys() ?? [])];
-      lights = await releaseStackOutput(scene.stackId, fadeMs);
+      lights = await releaseStackOutput(scene.stackId, fadeMs, outputGeneration);
       targets = (await store.list()).filter((light) => targetIds.includes(light.id));
     } else {
       const allLights = await store.list();

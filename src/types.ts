@@ -434,10 +434,10 @@ export interface TimecodeProgram {
 
 export const DEFAULT_LIGHT_STATE: Omit<LightState, 'patternStartedAt'> = {
   on: false,
-  brightness: 100,
-  color: '#FFFFFF',
+  brightness: 0,
+  color: '#000000',
   pattern: 'solid',
-  speed: 50,
+  speed: 0,
   fadeMs: 0,
   phaseOffset: 0,
 };

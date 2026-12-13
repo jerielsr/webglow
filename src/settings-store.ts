@@ -44,6 +44,12 @@ interface PersistedSettings {
   guestControlMode?: 'individual' | 'scalable';
   fixtureGroups?: FixtureGroupResource[];
   artnetInterface?: string;
+  networkHost?: string;
+  networkPort?: number;
+  httpsPort?: number;
+  allowedClientNetworks?: string[];
+  allowedOrigins?: string[];
+  wledRequestTimeoutMs?: number;
   portalAccount?: PortalAccount;
 }
 
@@ -64,6 +70,12 @@ export interface PublicSettings {
   guestControlMode: 'individual' | 'scalable';
   fixtureGroups: FixtureGroupResource[];
   artnetInterface: string;
+  networkHost?: string;
+  networkPort?: number;
+  httpsPort?: number;
+  allowedClientNetworks: string[];
+  allowedOrigins: string[];
+  wledRequestTimeoutMs: number;
   playbackFaders: PlaybackFaderResource[];
 }
 
@@ -103,6 +115,12 @@ function cloneSettings(settings: PersistedSettings): PersistedSettings {
     ...(settings.guestControlMode ? { guestControlMode: settings.guestControlMode } : {}),
     ...(settings.fixtureGroups ? { fixtureGroups: settings.fixtureGroups.map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })) } : {}),
     ...(settings.artnetInterface ? { artnetInterface: settings.artnetInterface } : {}),
+    ...(settings.networkHost ? { networkHost: settings.networkHost } : {}),
+    ...(settings.networkPort === undefined ? {} : { networkPort: settings.networkPort }),
+    ...(settings.httpsPort === undefined ? {} : { httpsPort: settings.httpsPort }),
+    ...(settings.allowedClientNetworks ? { allowedClientNetworks: [...settings.allowedClientNetworks] } : {}),
+    ...(settings.allowedOrigins ? { allowedOrigins: [...settings.allowedOrigins] } : {}),
+    ...(settings.wledRequestTimeoutMs === undefined ? {} : { wledRequestTimeoutMs: settings.wledRequestTimeoutMs }),
     ...(settings.portalAccount ? { portalAccount: { ...settings.portalAccount } } : {}),
   };
 }
@@ -150,6 +168,12 @@ function hasSettingsShape(value: unknown): value is PersistedSettings {
       typeof group === 'object' && group !== null && typeof group.id === 'string' && typeof group.name === 'string' &&
       typeof group.updatedAt === 'string' && Array.isArray(group.fixtureIds) && group.fixtureIds.every((id) => typeof id === 'string')))) &&
     (settings.artnetInterface === undefined || (typeof settings.artnetInterface === 'string' && settings.artnetInterface.length > 0 && settings.artnetInterface.length <= 128 && settings.artnetInterface.trim() === settings.artnetInterface && !/[\u0000-\u001f]/.test(settings.artnetInterface))) &&
+    (settings.networkHost === undefined || (typeof settings.networkHost === 'string' && settings.networkHost.length > 0 && settings.networkHost.length <= 64 && !/[\u0000-\u001f\s]/.test(settings.networkHost))) &&
+    (settings.networkPort === undefined || (Number.isInteger(settings.networkPort) && settings.networkPort >= 1 && settings.networkPort <= 65535)) &&
+    (settings.httpsPort === undefined || (Number.isInteger(settings.httpsPort) && settings.httpsPort >= 1 && settings.httpsPort <= 65535)) &&
+    (settings.allowedClientNetworks === undefined || (Array.isArray(settings.allowedClientNetworks) && settings.allowedClientNetworks.length <= 128 && settings.allowedClientNetworks.every((item) => typeof item === 'string' && item.length <= 64))) &&
+    (settings.allowedOrigins === undefined || (Array.isArray(settings.allowedOrigins) && settings.allowedOrigins.length <= 64 && settings.allowedOrigins.every((item) => typeof item === 'string' && item.length <= 512))) &&
+    (settings.wledRequestTimeoutMs === undefined || (Number.isInteger(settings.wledRequestTimeoutMs) && settings.wledRequestTimeoutMs >= 500 && settings.wledRequestTimeoutMs <= 30000)) &&
     (account === undefined ||
       (typeof account.username === 'string' &&
         typeof account.passwordSalt === 'string' &&
@@ -213,6 +237,12 @@ export class SettingsStore {
       guestControlMode: this.settings.guestControlMode ?? 'individual',
       fixtureGroups: (this.settings.fixtureGroups ?? []).map((group) => ({ ...group, fixtureIds: [...group.fixtureIds] })),
       artnetInterface: this.settings.artnetInterface ?? 'auto',
+      ...(this.settings.networkHost ? { networkHost: this.settings.networkHost } : {}),
+      ...(this.settings.networkPort === undefined ? {} : { networkPort: this.settings.networkPort }),
+      ...(this.settings.httpsPort === undefined ? {} : { httpsPort: this.settings.httpsPort }),
+      allowedClientNetworks: [...(this.settings.allowedClientNetworks ?? [])],
+      allowedOrigins: [...(this.settings.allowedOrigins ?? [])],
+      wledRequestTimeoutMs: this.settings.wledRequestTimeoutMs ?? 5_000,
       playbackFaders: (this.settings.playbackFaders ?? []).map((fader) => ({ ...fader })),
     };
   }
@@ -461,6 +491,12 @@ export class SettingsStore {
     fixturePages?: FixturePageResource[];
     guestControlMode?: 'individual' | 'scalable';
     artnetInterface?: string;
+    networkHost?: string;
+    networkPort?: number;
+    httpsPort?: number;
+    allowedClientNetworks?: string[];
+    allowedOrigins?: string[];
+    wledRequestTimeoutMs?: number;
   }): Promise<PublicSettings> {
     const previous = cloneSettings(this.settings);
     this.settings = {
@@ -482,6 +518,12 @@ export class SettingsStore {
       ...(input.fixturePages === undefined ? {} : { fixturePages: input.fixturePages.map((page) => ({ ...page, placements: page.placements.map((placement) => ({ ...placement })) })) }),
       ...(input.guestControlMode === undefined ? {} : { guestControlMode: input.guestControlMode }),
       ...(input.artnetInterface === undefined ? {} : { artnetInterface: input.artnetInterface }),
+      ...(input.networkHost === undefined ? {} : { networkHost: input.networkHost }),
+      ...(input.networkPort === undefined ? {} : { networkPort: input.networkPort }),
+      ...(input.httpsPort === undefined ? {} : { httpsPort: input.httpsPort }),
+      ...(input.allowedClientNetworks === undefined ? {} : { allowedClientNetworks: [...input.allowedClientNetworks] }),
+      ...(input.allowedOrigins === undefined ? {} : { allowedOrigins: [...input.allowedOrigins] }),
+      ...(input.wledRequestTimeoutMs === undefined ? {} : { wledRequestTimeoutMs: input.wledRequestTimeoutMs }),
     };
     try {
       await this.persist();
@@ -539,5 +581,20 @@ export class SettingsStore {
     });
     this.pendingWrite = write;
     await write;
+  }
+}
+
+/** Read persisted listener overrides before the HTTP server is created. */
+export async function readSavedNetworkListenerSettings(settingsFile: string): Promise<{ host?: string; port?: number; httpsPort?: number }> {
+  try {
+    const parsed = JSON.parse(await readFile(settingsFile, 'utf8')) as Partial<PersistedSettings>;
+    return {
+      ...(typeof parsed.networkHost === 'string' ? { host: parsed.networkHost } : {}),
+      ...(typeof parsed.networkPort === 'number' ? { port: parsed.networkPort } : {}),
+      ...(typeof parsed.httpsPort === 'number' ? { httpsPort: parsed.httpsPort } : {}),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw new Error(`Unable to load saved network listener settings from ${settingsFile}: ${String(error)}`);
   }
 }
