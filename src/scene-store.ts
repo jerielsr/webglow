@@ -12,21 +12,61 @@ interface PersistedScenes {
   activeScalableCueId?: string;
 }
 
+function cloneLightPatch(patch: LightPatch): LightPatch {
+  const legacyTransition = (patch.colorTransition as string | undefined) === 'ramp' ? 'ramp-up' : patch.colorTransition;
+  return {
+    ...patch,
+    ...(patch.colors && Array.isArray(patch.colors) ? { colors: [...patch.colors] } : {}),
+    ...(patch.layers && Array.isArray(patch.layers) ? { layers: patch.layers.map((layer) => ({ ...layer })) } : {}),
+    ...(legacyTransition ? { colorTransition: legacyTransition } : {}),
+    ...(patch.colorTransitions ? { colorTransitions: patch.colorTransitions.map((transition) => (transition as string) === 'ramp' ? 'ramp-up' : transition) } : {}),
+  };
+}
+
 function cloneScene(scene: SceneResource): SceneResource {
-  const legacyTransition = (scene.state.colorTransition as string | undefined) === 'ramp' ? 'ramp-up' : scene.state.colorTransition;
   return {
     ...scene,
     stackId: scene.stackId || 'main',
     ids: typeof scene.ids === 'string' ? scene.ids : [...scene.ids],
-    state: {
-      ...scene.state,
-      ...(scene.state.colors ? { colors: [...scene.state.colors] } : {}),
-      ...(legacyTransition ? { colorTransition: legacyTransition } : {}),
-      ...(scene.state.colorTransitions ? { colorTransitions: scene.state.colorTransitions.map((transition) => (transition as string) === 'ramp' ? 'ramp-up' : transition) } : {}),
-    },
+    state: cloneLightPatch(scene.state),
+    ...(scene.fixtureStates === undefined ? {} : {
+      fixtureStates: Object.fromEntries(Object.entries(scene.fixtureStates).map(([id, patch]) => [id, cloneLightPatch(patch)])),
+    }),
     ...(scene.scaleEffect === undefined ? {} : { scaleEffect: scene.scaleEffect }),
     ...(scene.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(scene.attributeTimings) }),
   };
+}
+
+function mergeFixtureStates(current: SceneResource, input: UpdateSceneInput): SceneResource['fixtureStates'] {
+  const mode = input.stateMode ?? 'merge';
+  const result: NonNullable<SceneResource['fixtureStates']> = mode === 'replace'
+    ? {}
+    : Object.fromEntries(Object.entries(current.fixtureStates ?? {}).map(([id, patch]) => [id, cloneLightPatch(patch)]));
+
+  // A shared-state merge is intended to affect every cue target. Remove stale
+  // fixture overrides for those incoming fields so they do not mask the new base.
+  if (input.state && mode === 'merge') {
+    const targets = input.ids ?? current.ids;
+    const targetSet = Array.isArray(targets) ? new Set(targets) : undefined;
+    const fields = Object.keys(input.state);
+    for (const [id, patch] of Object.entries(result)) {
+      if (targetSet && !targetSet.has(id)) continue;
+      for (const field of fields) delete (patch as Record<string, unknown>)[field];
+      if (!Object.keys(patch).length) delete result[id];
+    }
+  }
+
+  for (const [id, incoming] of Object.entries(input.fixtureStates ?? {})) {
+    const patch: LightPatch = mode === 'replace' ? {} : { ...(result[id] ?? {}) };
+    for (const [field, value] of Object.entries(incoming)) {
+      if (field === 'color' && value === null) delete (patch as Record<string, unknown>)[field];
+      else (patch as Record<string, unknown>)[field] = value;
+    }
+    if (Object.keys(patch).length) result[id] = patch;
+    else delete result[id];
+  }
+
+  return Object.keys(result).length ? result : undefined;
 }
 
 function stripLegacyDefaultBlue(state: LightPatch): boolean {
@@ -61,6 +101,7 @@ function hasSceneShape(value: unknown): value is SceneResource {
     typeof scene.name === 'string' &&
     (scene.ids === 'all' || scene.ids === 'guests' || (Array.isArray(scene.ids) && scene.ids.every((id) => typeof id === 'string'))) &&
     hasPatchShape(scene.state) &&
+    (scene.fixtureStates === undefined || (typeof scene.fixtureStates === 'object' && scene.fixtureStates !== null && !Array.isArray(scene.fixtureStates) && Object.values(scene.fixtureStates).every(hasPatchShape))) &&
     typeof scene.revision === 'number' &&
     typeof scene.createdAt === 'string' &&
     typeof scene.updatedAt === 'string' &&
@@ -362,6 +403,7 @@ export class SceneStore {
         if (color === null) delete state.color;
         return state;
       })() }),
+      ...(input.fixtureStates === undefined && input.state === undefined && input.stateMode !== 'replace' ? {} : { fixtureStates: mergeFixtureStates(current, input) }),
       ...(input.scaleEffect === undefined ? {} : { scaleEffect: input.scaleEffect }),
       ...(input.effectDirection === undefined ? {} : { effectDirection: input.effectDirection }),
       ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),
@@ -417,6 +459,7 @@ export class SceneStore {
       stackId,
       ids: typeof input.ids === 'string' ? input.ids : [...input.ids],
       state: { ...input.state },
+      ...(input.fixtureStates === undefined ? {} : { fixtureStates: Object.fromEntries(Object.entries(input.fixtureStates).map(([id, patch]) => [id, cloneLightPatch(patch)])) }),
       ...(input.attributeTimings === undefined ? {} : { attributeTimings: structuredClone(input.attributeTimings) }),
       ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
       ...(input.fadeOutMs === undefined ? {} : { fadeOutMs: input.fadeOutMs }),
@@ -491,10 +534,17 @@ export class SceneStore {
     const previous = new Map([...this.scenes].map(([id, scene]) => [id, cloneScene(scene)]));
     let changed = 0;
     for (const [id, scene] of this.scenes) {
-      if (scene.state.mediaUrl !== mediaUrl) continue;
+      const stateMatches = scene.state.mediaUrl === mediaUrl;
+      const fixtureStates = scene.fixtureStates === undefined ? undefined : Object.fromEntries(Object.entries(scene.fixtureStates).map(([fixtureId, patch]) => [
+        fixtureId,
+        patch.mediaUrl === mediaUrl ? { ...patch, mediaUrl: null, mediaKind: null } : patch,
+      ]));
+      const fixtureStatesChanged = Object.entries(scene.fixtureStates ?? {}).some(([, patch]) => patch.mediaUrl === mediaUrl);
+      if (!stateMatches && !fixtureStatesChanged) continue;
       this.scenes.set(id, {
         ...scene,
-        state: { ...scene.state, mediaUrl: null, mediaKind: null },
+        ...(stateMatches ? { state: { ...scene.state, mediaUrl: null, mediaKind: null } } : {}),
+        ...(fixtureStates === undefined ? {} : { fixtureStates }),
         revision: scene.revision + 1,
         updatedAt: new Date().toISOString(),
       });

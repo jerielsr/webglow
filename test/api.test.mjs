@@ -787,6 +787,133 @@ test('records, plays, and deletes persistent console cues', async () => {
   });
 });
 
+test('merges cue attributes into selected fixtures without replacing the shared look or other fixtures', async () => {
+  const wledClient = new WledClient(async (_url, init) => {
+    const body = init?.method === 'POST'
+      ? { state: { on: true } }
+      : {
+          info: { name: 'Merge-test WLED' },
+          effects: ['Solid', 'Breathe', 'Strobe', 'Rainbow', 'Chase', 'Twinkle'],
+          state: { on: true, bri: 128, transition: 0, seg: [{ id: 0, bri: 128, col: [[18, 34, 68]], fx: 0, sx: 64 }] },
+        };
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+
+  await withApp(async (app) => {
+    for (const id of ['merge-left', 'merge-right']) {
+      const created = await app.inject({ method: 'POST', url: '/api/v1/lights', payload: { id } });
+      assert.equal(created.statusCode, 201);
+    }
+    const artnet = await app.inject({
+      method: 'POST',
+      url: '/api/v1/lights',
+      payload: { id: 'merge-artnet', kind: 'artnet', artnet: { address: '127.0.0.1', universe: 7, profileId: 'stairville-led-par-64-5ch', startAddress: 1 } },
+    });
+    assert.equal(artnet.statusCode, 201);
+    const wled = await app.inject({
+      method: 'POST',
+      url: '/api/v1/lights',
+      payload: { id: 'merge-wled', kind: 'wled', wled: { url: 'http://wled.test', segment: 0 } },
+    });
+    assert.equal(wled.statusCode, 201);
+
+    const sharedLook = { on: true, brightness: 72, color: '#124477', pattern: 'breathe', speed: 32, fadeMs: 0 };
+    const createdCue = await app.inject({
+      method: 'POST',
+      url: '/api/v1/scenes',
+      payload: { id: 'merge-check', ids: ['merge-left', 'merge-right'], state: sharedLook },
+    });
+    assert.equal(createdCue.statusCode, 201);
+
+    const firstMerge = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/scenes/merge-check',
+      payload: {
+        stateMode: 'merge',
+        ids: ['merge-left', 'merge-right', 'merge-artnet', 'merge-wled'],
+        fixtureStates: {
+          'merge-artnet': { brightness: 41, color: '#D03564', pattern: 'pulse', speed: 81 },
+          'merge-wled': { brightness: 49, color: '#3355CC', pattern: 'rainbow', speed: 63 },
+        },
+      },
+    });
+    assert.equal(firstMerge.statusCode, 200);
+    assert.deepEqual(firstMerge.json().scene.state, sharedLook);
+    assert.deepEqual(firstMerge.json().scene.fixtureStates['merge-artnet'], {
+      brightness: 41, color: '#D03564', pattern: 'pulse', speed: 81,
+    });
+    assert.deepEqual(firstMerge.json().scene.fixtureStates['merge-wled'], {
+      brightness: 49, color: '#3355CC', pattern: 'rainbow', speed: 63,
+    });
+
+    const secondMerge = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/scenes/merge-check',
+      payload: { stateMode: 'merge', fixtureStates: { 'merge-artnet': { speed: 88 }, 'merge-wled': { speed: 77 } } },
+    });
+    assert.equal(secondMerge.statusCode, 200);
+    assert.deepEqual(secondMerge.json().scene.fixtureStates['merge-artnet'], {
+      brightness: 41, color: '#D03564', pattern: 'pulse', speed: 88,
+    });
+    assert.equal(secondMerge.json().scene.fixtureStates['merge-wled'].speed, 77);
+
+    const exported = await app.inject({ method: 'GET', url: '/api/v1/showfile' });
+    assert.equal(exported.statusCode, 200);
+    const showfile = exported.json();
+    assert.deepEqual(showfile.cues.find((cue) => cue.id === 'merge-check').fixtureStates['merge-artnet'], {
+      brightness: 41, color: '#D03564', pattern: 'pulse', speed: 88,
+    });
+    assert.equal(showfile.cues.find((cue) => cue.id === 'merge-check').fixtureStates['merge-wled'].speed, 77);
+    const imported = await app.inject({ method: 'PUT', url: '/api/v1/showfile', payload: showfile });
+    assert.equal(imported.statusCode, 200);
+    const reloaded = await app.inject({ method: 'GET', url: '/api/v1/scenes' });
+    assert.deepEqual(reloaded.json().scenes.find((cue) => cue.id === 'merge-check').fixtureStates['merge-artnet'], {
+      brightness: 41, color: '#D03564', pattern: 'pulse', speed: 88,
+    });
+    assert.equal(reloaded.json().scenes.find((cue) => cue.id === 'merge-check').fixtureStates['merge-wled'].speed, 77);
+
+    const go = await app.inject({ method: 'POST', url: '/api/v1/scenes/merge-check/go' });
+    assert.equal(go.statusCode, 200);
+    const outputs = new Map(go.json().lights.map((light) => [light.id, light.state]));
+    assert.equal(outputs.get('merge-left').color, '#124477');
+    assert.equal(outputs.get('merge-left').brightness, 72);
+    assert.equal(outputs.get('merge-left').pattern, 'breathe');
+    assert.equal(outputs.get('merge-right').color, '#124477');
+    assert.equal(outputs.get('merge-artnet').color, '#D03564');
+    assert.equal(outputs.get('merge-artnet').brightness, 41);
+    assert.equal(outputs.get('merge-artnet').pattern, 'pulse');
+    assert.equal(outputs.get('merge-artnet').speed, 88);
+    assert.equal(outputs.get('merge-wled').color, '#3355CC');
+    assert.equal(outputs.get('merge-wled').pattern, 'rainbow');
+    assert.equal(outputs.get('merge-wled').speed, 77);
+
+    const sharedMerge = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/scenes/merge-check',
+      payload: { stateMode: 'merge', state: { color: '#0A7' } },
+    });
+    assert.equal(sharedMerge.statusCode, 200);
+    assert.equal(sharedMerge.json().scene.state.color, '#00AA77');
+    assert.equal(sharedMerge.json().scene.fixtureStates['merge-artnet'].color, undefined);
+    assert.equal(sharedMerge.json().scene.fixtureStates['merge-artnet'].speed, 88);
+
+    const sharedGo = await app.inject({ method: 'POST', url: '/api/v1/scenes/merge-check/go' });
+    const sharedOutputs = new Map(sharedGo.json().lights.map((light) => [light.id, light.state]));
+    assert.equal(sharedOutputs.get('merge-left').color, '#00AA77');
+    assert.equal(sharedOutputs.get('merge-artnet').color, '#00AA77');
+    assert.equal(sharedOutputs.get('merge-artnet').speed, 88);
+
+    const overwrite = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/scenes/merge-check',
+      payload: { stateMode: 'replace', ids: ['merge-artnet'], state: { on: true, color: '#335577' } },
+    });
+    assert.equal(overwrite.statusCode, 200);
+    assert.equal(overwrite.json().scene.fixtureStates, undefined);
+    assert.deepEqual(overwrite.json().scene.state, { on: true, color: '#335577' });
+  }, {}, { wledClient });
+});
+
 test('triggers and deletes cues with nonnumeric IDs', async () => {
   await withApp(async (app) => {
     await app.inject({ method: 'POST', url: '/api/v1/lights', payload: { id: 'string-cue-target' } });

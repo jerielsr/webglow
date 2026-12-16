@@ -3696,12 +3696,15 @@
     try {
       const cueState = getStoredCueState(cueTargetLights(targetMode, selectedTargets));
       if ((!state.programmerAttributes.has("intensity") || !Object.hasOwn(cueState, "brightness")) && cueState.on !== false) delete cueState.on;
+      const selectedFixtureMerge = mode === "merge" && targetMode === "selected";
       const result = await api("/scenes/" + encodeURIComponent(scene.id), {
         method: "PATCH",
         body: {
           name: $("#cue-name").value.trim() || scene.name,
           ...readCueMetadata(true),
-          state: cueState,
+          ...(selectedFixtureMerge
+            ? { fixtureStates: Object.fromEntries(selectedTargets.map((id) => [id, cueState])) }
+            : { state: cueState }),
           stateMode: mode,
           ids: mode === "merge"
             ? mergeCueTargets(scene.ids, targetMode === "selected" ? selectedTargets : targetMode)
@@ -3714,7 +3717,9 @@
       await loadScenes();
       notify(mode === "replace"
         ? "Cue " + scene.id + " overwritten with the selected programmer attributes. Unselected output attributes were removed."
-        : "Cue " + scene.id + " merged. Existing fixture targets and unselected saved attributes were preserved.", "success");
+        : selectedFixtureMerge
+          ? "Cue " + scene.id + " merged into the selected fixture(s) only. Other fixtures and unselected saved attributes were preserved."
+          : "Cue " + scene.id + " merged. Existing fixture targets and unselected saved attributes were preserved.", "success");
     } catch (error) { handleError(error); }
   }
   async function updateCueFade(cueId, input) {
@@ -3844,7 +3849,12 @@
     } catch (error) { handleError(error); }
   }
   function loadCueToProgrammer(scene) {
-    setProgrammerInputs(scene.state || {});
+    const sceneIds = Array.isArray(scene.ids) ? scene.ids : [];
+    const currentSelection = selectedProgrammerIds();
+    const previewFixtureId = currentSelection.length === 1
+      ? currentSelection[0]
+      : sceneIds.length === 1 ? sceneIds[0] : undefined;
+    setProgrammerInputs({ ...(scene.state || {}), ...(previewFixtureId ? scene.fixtureStates?.[previewFixtureId] : {}) });
     $("#program-direction").value = scene.effectDirection || "forward";
     $("#cue-number").value = scene.id;
     $("#cue-name").value = scene.name;
@@ -3861,7 +3871,6 @@
     $("#cue-target-mode").value = scene.ids === "all" ? "all" : scene.ids === "guests" ? "guests" : "selected";
     state.programmerGuestTarget = scene.ids === "guests";
     state.programmerGuestSection = null;
-    const sceneIds = Array.isArray(scene.ids) ? scene.ids : [];
     state.selected = new Set(sceneIds.filter((id) => state.lights.some((light) => light.id === id && !light.guest)));
     state.selectedGuestIds = new Set(sceneIds.filter((id) => state.lights.some((light) => light.id === id && light.guest)));
     setCueTargetControls();
@@ -4110,6 +4119,7 @@
     if (view === "deck") void refreshPlaybackFaders();
   }
   function showAuth() {
+    document.body.classList.add("auth-locked");
     $("#auth-dialog").hidden = false;
     $("#auth-title").textContent = state.status?.setupRequired ? "Create your portal owner" : "Sign in to WebGlow";
     $("#auth-copy").textContent = state.status?.setupRequired
@@ -4157,7 +4167,10 @@
     try {
       state.status = await api("/auth/status");
       if (!state.status.authenticated) { showAuth(); return false; }
+      document.body.classList.remove("auth-locked");
       $("#auth-dialog").hidden = true;
+      $("#reset-dialog").hidden = true;
+      updateToastFooterOffset();
       await Promise.all([loadLights(), loadScenes(), loadSettings(), loadMetrics(), loadGuests(), loadHistory(), loadMedia(), loadDmxSetup()]);
       if (!state.cuePlaybackTimer) state.cuePlaybackTimer = window.setInterval(() => { void refreshCuePlayback(); }, 700);
       if (!state.timecodeConsole) {

@@ -153,6 +153,7 @@ function validateCue(value: unknown, now: string): SceneResource {
     stackId: input.stackId ?? 'main',
     ids: input.ids,
     state: { ...input.state },
+    ...(input.fixtureStates === undefined ? {} : { fixtureStates: input.fixtureStates }),
     ...(input.attributeTimings === undefined ? {} : { attributeTimings: input.attributeTimings }),
     ...(input.delayMs === undefined ? {} : { delayMs: input.delayMs }),
     ...(input.fadeOutMs === undefined ? {} : { fadeOutMs: input.fadeOutMs }),

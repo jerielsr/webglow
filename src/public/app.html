@@ -13,7 +13,7 @@
     <link rel="apple-touch-icon" href="/app-icon.svg" />
     <link rel="stylesheet" href="/portal.css" />
   </head>
-  <body class="console-body">
+  <body class="console-body auth-locked">
     <header class="console-header">
       <a class="console-brand" href="/admin" data-route aria-label="WebGlow Console home"><span class="console-mark">W</span><span>WebGlow <b>Console</b></span></a>
       <nav class="console-nav" aria-label="Portal navigation">
@@ -628,7 +628,7 @@
                 <li><code>POST /api/v1/lights/:id/dimmer</code> — increase/decrease by a percentage, toggle, turn on, or turn off.</li>
                 <li><code>POST /api/v1/fixture-groups/:groupId/dimmer</code> — the same dimmer actions for a saved group.</li>
                 <li><code>POST /api/v1/scenes/:cueId/go</code> — run one cue; optional <code>{"fadeMs":3000}</code> overrides its fades for this run. Stack <code>go</code>/<code>back</code> endpoints accept the same override.</li>
-                <li><code>PATCH /api/v1/scenes/:sceneId</code> — send <code>stateMode:"merge"</code> to preserve unmentioned cue attributes or <code>stateMode:"replace"</code> to replace the saved look; <code>ids:[]</code> clears its targets.</li>
+                <li><code>PATCH /api/v1/scenes/:sceneId</code> — merge shared fields with <code>stateMode:"merge"</code>, or send <code>fixtureStates:{"fixture-id":{...}}</code> to merge fields for selected fixtures only. <code>stateMode:"replace"</code> replaces the saved look and clears fixture overrides; <code>ids:[]</code> clears its targets.</li>
                 <li><code>POST /api/v1/</code> — shared FreeShow endpoint for cues, HITs, song timelines, and faders. Send <code>{"triggerToken":"item-key"}</code>; cues accept <code>fadeMs</code>, while song timelines accept <code>positionMs</code> (for example <code>42000</code> starts at 42 seconds). HITs use their saved timing; no Bearer header is needed.</li>
                 <li><code>POST /api/v1/scenes/:cueId/release</code> — fade a cue's targets off; optionally pass <code>{"fadeMs":3000}</code> to override its saved fade-out for this request (0–60000 ms).</li>
                 <li><code>POST /api/v1/chases/:chaseId/control</code> with <code>{"action":"go"}</code> runs a saved chase.</li>
@@ -783,7 +783,7 @@
         <h2 id="cue-update-dialog-title">Update cue</h2>
         <p id="cue-update-dialog-summary" class="console-copy"></p>
         <div class="cue-update-choices">
-          <button id="cue-update-merge" class="cue-update-choice" type="button"><strong>Merge selected attributes</strong><span>Add the selected fixtures to this cue and preserve its existing targets and all unselected saved attributes.</span></button>
+          <button id="cue-update-merge" class="cue-update-choice" type="button"><strong>Merge selected attributes</strong><span>Merge into the chosen target scope. Current selection changes only selected fixtures; existing targets and unselected attributes stay intact.</span></button>
           <button id="cue-update-overwrite" class="cue-update-choice" type="button"><strong>Overwrite saved look</strong><span>Replace this cue’s output data with selected programmer attributes. Unselected output attributes are cleared.</span></button>
           <button id="cue-update-remove" class="cue-update-choice destructive" type="button"><strong>Remove selected fixtures</strong><span id="cue-update-remove-summary">Remove selected fixtures or joined phones from this cue without changing its saved look.</span></button>
         </div>

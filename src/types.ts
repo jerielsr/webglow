@@ -182,6 +182,11 @@ export interface LightPatch {
   layers?: VisualEffectLayer[] | null;
 }
 
+/** Output-only cue attributes saved specifically for one fixture. */
+export type SceneFixturePatch = Omit<LightPatch, 'name' | 'fixtureNumber' | 'expectedRevision' | 'phaseOffset'>;
+/** Update patch allowing a fixture colour override to be removed and inherit the cue's shared colour. */
+export type SceneFixturePatchUpdate = Omit<SceneFixturePatch, 'color'> & { color?: string | null };
+
 /** A saved console cue. The state is applied to its targets when the cue is run. */
 export interface SceneResource {
   id: string;
@@ -191,6 +196,8 @@ export interface SceneResource {
   stackId: string;
   ids: 'all' | 'guests' | string[];
   state: LightPatch;
+  /** Sparse output patches layered over state for specific fixture IDs. */
+  fixtureStates?: Record<string, SceneFixturePatch>;
   /** Optional per-attribute fade and start delay, in milliseconds. */
   attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
   delayMs?: number;
@@ -213,6 +220,7 @@ export interface CreateSceneInput {
   stackId?: string;
   ids: 'all' | 'guests' | string[];
   state: LightPatch;
+  fixtureStates?: Record<string, SceneFixturePatch>;
   attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
   delayMs?: number;
   fadeOutMs?: number;
@@ -269,6 +277,8 @@ export interface UpdateSceneInput {
   stackId?: string;
   ids?: 'all' | 'guests' | string[];
   state?: Omit<LightPatch, 'color'> & { color?: string | null };
+  /** Per-fixture attributes to merge over (or replace within) the shared cue state. */
+  fixtureStates?: Record<string, SceneFixturePatchUpdate>;
   stateMode?: 'merge' | 'replace';
   attributeTimings?: Partial<Record<CueAttribute, CueAttributeTiming>>;
   delayMs?: number;

@@ -21,6 +21,7 @@ import { DmxProfileStore, UdmxOutput, validateArtNetFixtureConfig, validateArtNe
 import { ApiError } from './errors.js';
 import { LightStore } from './light-store.js';
 import { Metrics } from './metrics.js';
+import { refreshStaleNativeLanUrl } from './network-address.js';
 import { NetworkLogStore } from './network-log.js';
 import { PortalAuth } from './portal-auth.js';
 import { SceneStore } from './scene-store.js';
@@ -625,7 +626,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   }
 
   function publicBaseUrl(request: FastifyRequest): string {
-    const configured = settings.getPublicSettings().publicBaseUrl ?? config.publicBaseUrl;
+    const configured = refreshStaleNativeLanUrl(settings.getPublicSettings().publicBaseUrl ?? config.publicBaseUrl);
     let base = configured;
     if (base && config.httpsEnabled) {
       const url = new URL(base);
@@ -998,7 +999,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const ordered = await arrangeFixtureIds(lights.map((light) => light.id), scene.effectDirection ?? 'forward');
     await updateLights(ordered.map((id, index) => ({
       id,
-      patch: normalizeLegacyDefaultBluePatch(lightById.get(id), { ...scene.state, phaseOffset: index / count }),
+      patch: normalizeLegacyDefaultBluePatch(lightById.get(id), { ...scene.state, ...scene.fixtureStates?.[id], phaseOffset: index / count }),
     })));
   }
 
@@ -1147,40 +1148,54 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       effect: ['pattern', 'speed', 'layers'],
       media: ['mediaUrl', 'mediaKind', 'mediaOpacity'],
     } as const;
-    const basePatch: LightPatch = { ...scene.state };
-    if (fadeMsOverride !== undefined) basePatch.fadeMs = fadeMsOverride;
-    const delayed: Array<{ patch: LightPatch; delayMs: number }> = [];
-    for (const [groupName, fields] of Object.entries(groups) as Array<[keyof typeof groups, readonly string[]]>) {
-      const timing = scene.attributeTimings?.[groupName];
-      if (!timing) continue;
-      const patch: LightPatch = { fadeMs: fadeMsOverride ?? timing.fadeMs };
-      for (const field of fields) {
-        if (Object.prototype.hasOwnProperty.call(scene.state, field)) {
-          (patch as Record<string, unknown>)[field] = (scene.state as Record<string, unknown>)[field];
-          delete (basePatch as Record<string, unknown>)[field];
-        }
-      }
-      if (Object.keys(patch).some((key) => key !== 'fadeMs')) delayed.push({ patch, delayMs: (scene.delayMs ?? 0) + timing.delayMs });
-    }
-    const baseFade = fadeMsOverride ?? basePatch.fadeMs ?? 0;
-    delete basePatch.fadeMs;
-    const actions = [...(Object.keys(basePatch).length ? [{ patch: { ...basePatch, fadeMs: baseFade }, delayMs: scene.delayMs ?? 0 }] : []), ...delayed];
-    const run = async (patch: LightPatch) => {
-      if (generation !== cueApplyGeneration.get(scene.stackId)) return;
+    const actions = new Map<string, { delayMs: number; updates: Array<{ id: string; patch: LightPatch }> }>();
+    const addAction = (lightId: string, index: number, patch: LightPatch, delayMs: number): void => {
+      if (!Object.keys(patch).some((key) => key !== 'fadeMs')) return;
+      const fadeMs = patch.fadeMs ?? 0;
+      const key = `${delayMs}:${fadeMs}`;
+      const action = actions.get(key) ?? { delayMs, updates: [] };
       const hasEffect = patch.pattern !== undefined && patch.pattern !== 'solid';
-      await applyStackLayerPatch(scene.stackId, orderedTargetIds.map((lightId, index) => ({
+      action.updates.push({
         id: lightId,
-        patch: normalizeLegacyDefaultBluePatch(targetById.get(lightId), { ...patch, ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}) }),
-      })), generation);
+        patch: normalizeLegacyDefaultBluePatch(targetById.get(lightId), {
+          ...patch,
+          ...(hasEffect ? { phaseOffset: index / Math.max(1, orderedTargetIds.length) } : {}),
+        }),
+      });
+      actions.set(key, action);
     };
-    const immediate = actions.filter((action) => action.delayMs === 0);
-    const later = actions.filter((action) => action.delayMs > 0);
-    await Promise.all(immediate.map((action) => run(action.patch)));
+    for (const [index, lightId] of orderedTargetIds.entries()) {
+      const effectiveState: LightPatch = { ...scene.state, ...scene.fixtureStates?.[lightId] };
+      if (fadeMsOverride !== undefined) effectiveState.fadeMs = fadeMsOverride;
+      const basePatch: LightPatch = { ...effectiveState };
+      for (const [groupName, fields] of Object.entries(groups) as Array<[keyof typeof groups, readonly string[]]>) {
+        const timing = scene.attributeTimings?.[groupName];
+        if (!timing) continue;
+        const patch: LightPatch = { fadeMs: fadeMsOverride ?? timing.fadeMs };
+        for (const field of fields) {
+          if (Object.prototype.hasOwnProperty.call(effectiveState, field)) {
+            (patch as Record<string, unknown>)[field] = (effectiveState as Record<string, unknown>)[field];
+            delete (basePatch as Record<string, unknown>)[field];
+          }
+        }
+        if (Object.keys(patch).some((key) => key !== 'fadeMs')) addAction(lightId, index, patch, (scene.delayMs ?? 0) + timing.delayMs);
+      }
+      const baseFade = fadeMsOverride ?? basePatch.fadeMs ?? 0;
+      delete basePatch.fadeMs;
+      if (Object.keys(basePatch).length) addAction(lightId, index, { ...basePatch, fadeMs: baseFade }, scene.delayMs ?? 0);
+    }
+    const run = async (updates: Array<{ id: string; patch: LightPatch }>) => {
+      if (generation !== cueApplyGeneration.get(scene.stackId)) return;
+      await applyStackLayerPatch(scene.stackId, updates, generation);
+    };
+    const immediate = [...actions.values()].filter((action) => action.delayMs === 0);
+    const later = [...actions.values()].filter((action) => action.delayMs > 0);
+    await Promise.all(immediate.map((action) => run(action.updates)));
     if (generation !== cueApplyGeneration.get(scene.stackId)) return { lights: await store.list(), targetIds: orderedTargetIds, generation };
     for (const action of later) {
       const timer = setTimeout(() => {
         if (generation !== cueApplyGeneration.get(scene.stackId)) return;
-        void run(action.patch).catch((error) => app.log.error({ err: error, cueId: scene.id }, 'Delayed cue attribute could not be applied.'));
+        void run(action.updates).catch((error) => app.log.error({ err: error, cueId: scene.id }, 'Delayed cue attribute could not be applied.'));
       }, action.delayMs);
       timer.unref?.();
     }
@@ -2030,7 +2045,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (type === 'cue' && event.cueId) {
         const scene = sceneById.get(event.cueId);
         if (!scene) continue;
-        for (const id of targetIds(scene.ids)) patches.set(id, { ...(patches.get(id) ?? {}), ...scene.state, fadeMs: 0 });
+        for (const id of targetIds(scene.ids)) patches.set(id, { ...(patches.get(id) ?? {}), ...scene.state, ...scene.fixtureStates?.[id], fadeMs: 0 });
       } else if (type === 'snapshot' && event.state && event.ids) {
         for (const id of targetIds(event.ids)) patches.set(id, { ...(patches.get(id) ?? {}), ...event.state, fadeMs: 0 });
       } else if (type === 'blackout') {
@@ -3541,8 +3556,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         },
       })),
       dmxProfiles: dmxProfiles.listCustom(),
-      cues: cueScenes.map(({ id, name, label, notes, stackId, ids, state, attributeTimings, delayMs, fadeOutMs, followCueId, followDelayMs, scaleEffect, effectDirection }) => ({
+      cues: cueScenes.map(({ id, name, label, notes, stackId, ids, state, fixtureStates, attributeTimings, delayMs, fadeOutMs, followCueId, followDelayMs, scaleEffect, effectDirection }) => ({
         id, name, stackId, ids, state,
+        ...(fixtureStates === undefined ? {} : { fixtureStates }),
         ...(label === undefined ? {} : { label }),
         ...(notes === undefined ? {} : { notes }),
         ...(attributeTimings === undefined ? {} : { attributeTimings }),
@@ -3581,6 +3597,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       for (const scene of cueScenes) {
         const id = scene.state.mediaUrl?.match(/^\/media\/([0-9a-f-]{36}\.(?:jpg|png|webp|gif|mp4|webm))$/i)?.[1];
         if (id) referencedIds.add(id);
+        for (const patch of Object.values(scene.fixtureStates ?? {})) {
+          const fixtureMediaId = patch.mediaUrl?.match(/^\/media\/([0-9a-f-]{36}\.(?:jpg|png|webp|gif|mp4|webm))$/i)?.[1];
+          if (fixtureMediaId) referencedIds.add(fixtureMediaId);
+        }
       }
       let bundledBytes = 0;
       const media = [] as Array<{ id: string; contentType: string; dataBase64: string }>;
@@ -3644,12 +3664,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
     const importedScenes = imported.scenes.map((scene) => {
       const mediaUrl = resolveMediaUrl(scene.state.mediaUrl);
+      const fixtureStates = scene.fixtureStates === undefined ? undefined : Object.fromEntries(Object.entries(scene.fixtureStates).map(([fixtureId, patch]) => {
+        if (typeof patch.mediaUrl !== 'string' || !patch.mediaUrl) return [fixtureId, patch];
+        const fixtureMediaUrl = resolveMediaUrl(patch.mediaUrl);
+        return [fixtureId, fixtureMediaUrl ? { ...patch, mediaUrl: fixtureMediaUrl } : { ...patch, mediaUrl: null, mediaKind: null }];
+      }));
       return {
         ...scene,
         state: {
           ...scene.state,
           ...(mediaUrl ? { mediaUrl } : { mediaUrl: null, mediaKind: null }),
         },
+        ...(fixtureStates === undefined ? {} : { fixtureStates }),
       };
     });
     stripLegacyDefaultBlueFromHits(imported.timecode);

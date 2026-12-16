@@ -16,6 +16,8 @@ import {
   type HitRetriggerPolicy,
   type MacroResource,
   type SeekBehavior,
+  type SceneFixturePatch,
+  type SceneFixturePatchUpdate,
   type TimecodeLossBehavior,
   type TimelineDisplayMode,
   type TimelineSnapMode,
@@ -524,7 +526,7 @@ export function validateChase(value: unknown): ChaseInput {
 
 export function validateCreateScene(value: unknown, allowEmptyIds = false): CreateSceneInput {
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['id', 'name', 'label', 'notes', 'stackId', 'ids', 'state', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
+  rejectUnknownKeys(record, ['id', 'name', 'label', 'notes', 'stackId', 'ids', 'state', 'fixtureStates', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const id = validateSceneId(record.id);
   const ids = validateSceneTargetIds(record.ids, allowEmptyIds);
   const state = validateLightPatch(record.state);
@@ -541,6 +543,7 @@ export function validateCreateScene(value: unknown, allowEmptyIds = false): Crea
     id,
     ids,
     state,
+    ...(record.fixtureStates === undefined ? {} : { fixtureStates: validateSceneFixtureStates(record.fixtureStates) as Record<string, SceneFixturePatch> }),
     ...(record.scaleEffect === undefined ? {} : { scaleEffect: record.scaleEffect as boolean }),
     ...(record.effectDirection === undefined ? {} : { effectDirection: record.effectDirection as EffectDirection }),
   };
@@ -560,7 +563,7 @@ export function validateCreateScene(value: unknown, allowEmptyIds = false): Crea
 
 export function validateUpdateScene(value: unknown): UpdateSceneInput {
   const record = asRecord(value, 'The request body');
-  rejectUnknownKeys(record, ['name', 'label', 'notes', 'stackId', 'ids', 'state', 'stateMode', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
+  rejectUnknownKeys(record, ['name', 'label', 'notes', 'stackId', 'ids', 'state', 'fixtureStates', 'stateMode', 'attributeTimings', 'delayMs', 'fadeOutMs', 'followCueId', 'followDelayMs', 'scaleEffect', 'effectDirection']);
   const input: UpdateSceneInput = {};
   if (record.name !== undefined) input.name = validateName(record.name);
   if (record.label !== undefined) input.label = validateName(record.label);
@@ -571,7 +574,7 @@ export function validateUpdateScene(value: unknown): UpdateSceneInput {
     if (record.stateMode !== 'merge' && record.stateMode !== 'replace') {
       throw new ApiError(400, 'invalid_request', 'stateMode must be "merge" or "replace".', { field: 'stateMode' });
     }
-    if (record.state === undefined) throw new ApiError(400, 'invalid_request', 'stateMode can only be provided when state is included.', { field: 'stateMode' });
+    if (record.state === undefined && record.fixtureStates === undefined) throw new ApiError(400, 'invalid_request', 'stateMode can only be provided when state or fixtureStates is included.', { field: 'stateMode' });
     input.stateMode = record.stateMode;
   }
   if (record.state !== undefined) {
@@ -583,6 +586,7 @@ export function validateUpdateScene(value: unknown): UpdateSceneInput {
     }
     input.state = { ...state, ...(clearColor ? { color: null } : {}) };
   }
+  if (record.fixtureStates !== undefined) input.fixtureStates = validateSceneFixtureStates(record.fixtureStates, true);
   if (record.scaleEffect !== undefined) {
     if (typeof record.scaleEffect !== 'boolean') throw new ApiError(400, 'invalid_request', 'scaleEffect must be a boolean.', { field: 'scaleEffect' });
     input.scaleEffect = record.scaleEffect;
@@ -599,6 +603,26 @@ export function validateUpdateScene(value: unknown): UpdateSceneInput {
   if (record.followDelayMs !== undefined) input.followDelayMs = validateBoundedNumber(record.followDelayMs, 'followDelayMs', 0, 600_000);
   if (!Object.keys(input).length) throw new ApiError(400, 'invalid_request', 'Provide at least one cue field to update.');
   return input;
+}
+
+function validateSceneFixtureStates(value: unknown, allowClearColor = false): Record<string, SceneFixturePatchUpdate> {
+  const record = asRecord(value, 'fixtureStates');
+  const entries = Object.entries(record);
+  if (!entries.length || entries.length > 512) {
+    throw new ApiError(400, 'invalid_request', 'fixtureStates must contain patches for between 1 and 512 fixtures.', { field: 'fixtureStates' });
+  }
+  const fixtureStates: Record<string, SceneFixturePatchUpdate> = {};
+  for (const [rawId, value] of entries) {
+    const id = validateLightId(rawId);
+    const rawPatch = asRecord(value, `fixtureStates.${id}`);
+    const clearColor = allowClearColor && Object.hasOwn(rawPatch, 'color') && rawPatch.color === null;
+    const patch = validateLightPatch(clearColor ? { ...rawPatch, color: undefined } : rawPatch);
+    if (patch.name !== undefined || patch.fixtureNumber !== undefined || patch.expectedRevision !== undefined || patch.phaseOffset !== undefined) {
+      throw new ApiError(400, 'invalid_request', 'Fixture cue patches can only include output fields.', { field: `fixtureStates.${id}` });
+    }
+    fixtureStates[id] = { ...patch, ...(clearColor ? { color: null } : {}) };
+  }
+  return fixtureStates;
 }
 
 function validateText(value: unknown, field: string, maximum: number): string {
