@@ -302,8 +302,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   type HitPlaybackRun = {
     timer: NodeJS.Timeout | null;
     activeUntil: number;
+    activationOrder: number;
     hit: HitResource;
     baseline: Array<{ id: string; patch: LightPatch }>;
+    outputPatches: Map<string, LightPatch>;
+    appliedIds: Set<string>;
     queue: number;
     fadeOutMs: number;
     fadeOutUntil: number | null;
@@ -314,6 +317,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     patchQueue: Promise<void>;
   };
   const hitPlayback = new Map<string, HitPlaybackRun>();
+  let hitActivationOrder = 0;
+  let hitPatchQueue: Promise<void> = Promise.resolve();
   const timecodeTransientRuns = new Map<string, {
     timer: NodeJS.Timeout | null;
     baseline: Array<{ id: string; patch: LightPatch }>;
@@ -1458,12 +1463,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return hitPlayback.get(hitId) === run && run.sweepGeneration === generation;
   }
 
-  function enqueueHitPatches(hitId: string, run: HitPlaybackRun, generation: number, updates: Array<{ id: string; patch: LightPatch }>): Promise<void> {
+  function activeHitRunsForLight(lightId: string): HitPlaybackRun[] {
+    const now = Date.now();
+    return [...hitPlayback.values()]
+      .filter((candidate) => candidate.fadeOutUntil === null && candidate.activeUntil > now && candidate.outputPatches.has(lightId))
+      .sort((first, second) => first.activationOrder - second.activationOrder);
+  }
+
+  function hitRestorePatch(run: HitPlaybackRun, lightId: string): LightPatch | undefined {
+    const activeRuns = activeHitRunsForLight(lightId);
+    if (activeRuns.some((candidate) => candidate.activationOrder > run.activationOrder)) return undefined;
+    const lowerRun = activeRuns
+      .filter((candidate) => candidate !== run && candidate.activationOrder < run.activationOrder && candidate.appliedIds.has(lightId))
+      .at(-1);
+    if (lowerRun) {
+      const patch = lowerRun.outputPatches.get(lightId);
+      if (patch) return { ...patch, fadeMs: run.fadeOutMs };
+    }
+    const baseline = run.baseline.find((item) => item.id === lightId);
+    return baseline ? { ...baseline.patch, fadeMs: run.fadeOutMs } : undefined;
+  }
+
+  function enqueueHitPatches(hitId: string, run: HitPlaybackRun, generation: number, updates: Array<{ id: string; patch: LightPatch }>, activeOutput = false): Promise<void> {
     if (!updates.length) return Promise.resolve();
-    const operation = run.patchQueue.catch(() => undefined).then(async () => {
+    const operation = hitPatchQueue.catch(() => undefined).then(async () => {
       if (!hitRunIsCurrent(hitId, run, generation)) return;
-      await updateLights(updates);
+      const currentUpdates = updates.flatMap((update) => {
+        if (activeOutput) {
+          const newerHitIsActive = activeHitRunsForLight(update.id)
+            .some((candidate) => candidate !== run && candidate.activationOrder > run.activationOrder);
+          return newerHitIsActive ? [] : [update];
+        }
+        const patch = hitRestorePatch(run, update.id);
+        return patch ? [{ id: update.id, patch }] : [];
+      });
+      if (!currentUpdates.length) return;
+      await updateLights(currentUpdates);
+      if (activeOutput && hitRunIsCurrent(hitId, run, generation)) {
+        currentUpdates.forEach((update) => run.appliedIds.add(update.id));
+      }
     });
+    hitPatchQueue = operation;
     run.patchQueue = operation;
     void operation.catch((error) => app.log.error({ err: error, hitId }, 'Hit sweep update failed.'));
     return operation;
@@ -1482,6 +1522,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     ids: string[],
     configuredSpreadMs: number,
     patchById: Map<string, LightPatch>,
+    activeOutput = false,
   ): { startedAt: number; spreadMs: number; immediate: Promise<void> } {
     const startedAt = Date.now();
     const spreadMs = ids.length > 1 ? configuredSpreadMs : 0;
@@ -1489,7 +1530,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const update = (targetIds: string[]) => enqueueHitPatches(hitId, run, generation, targetIds.flatMap((id) => {
       const patch = patchById.get(id);
       return patch ? [{ id, patch }] : [];
-    }));
+    }), activeOutput);
     if (spreadMs <= 0) {
       return { startedAt, spreadMs: 0, immediate: update(ids) };
     }
@@ -1545,13 +1586,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     const baselineById = new Map((existingRun?.baseline ?? []).map((item) => [item.id, item]));
     for (const light of selected) {
-      if (!baselineById.has(light.id)) baselineById.set(light.id, { id: light.id, patch: statePatchFromLight(light) });
+      if (baselineById.has(light.id)) continue;
+      const inheritedBaseline = [...hitPlayback.values()]
+        .filter((candidate) => candidate !== existingRun)
+        .sort((first, second) => first.activationOrder - second.activationOrder)
+        .map((candidate) => candidate.baseline.find((item) => item.id === light.id))
+        .find((item): item is { id: string; patch: LightPatch } => Boolean(item));
+      baselineById.set(light.id, inheritedBaseline ?? { id: light.id, patch: statePatchFromLight(light) });
     }
     const run = existingRun ?? {
       timer: null,
       activeUntil: 0,
+      activationOrder: 0,
       hit: structuredClone(hit),
       baseline: [],
+      outputPatches: new Map<string, LightPatch>(),
+      appliedIds: new Set<string>(),
       queue: 0,
       fadeOutMs: 0,
       fadeOutUntil: null,
@@ -1562,6 +1612,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       patchQueue: Promise.resolve(),
     };
     run.hit = structuredClone(hit);
+    run.activationOrder = ++hitActivationOrder;
+    run.outputPatches = new Map();
+    run.appliedIds.clear();
     const previousActiveUntil = run.activeUntil;
     run.baseline = [...baselineById.values()];
     run.fadeOutMs = hit.state.fadeMs ?? 0;
@@ -1587,7 +1640,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       fadeMs: 0,
       ...(hasEffect ? { phaseOffset: (orderedIndex.get(light.id) ?? 0) / Math.max(1, ordered.ids.length) } : {}),
     })]));
-    const scheduled = scheduleHitSweepUpdates(hit.id, run, ordered.generation, ordered.ids, requestedSweepInMs, patchById);
+    run.outputPatches = patchById;
+    const scheduled = scheduleHitSweepUpdates(hit.id, run, ordered.generation, ordered.ids, requestedSweepInMs, patchById, true);
     await scheduled.immediate;
     if (!hitRunIsCurrent(hit.id, run, ordered.generation)) return { active: true, policy: hit.retriggerPolicy };
     run.activeUntil = Math.max(run.activeUntil, scheduled.startedAt + scheduled.spreadMs + hit.durationMs);
